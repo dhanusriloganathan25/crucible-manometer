@@ -37,8 +37,12 @@ body {
 #app-frame {
   width: 100vw;
   height: 100vh;
+  height: 100dvh;
+  max-height: 100dvh;
+  padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
   display: flex;
   flex-direction: column;
+  overflow: hidden;
   background: radial-gradient(circle at 50% 45%, var(--bg-vignette) 0%, var(--bg-void) 78%);
 }
 
@@ -46,10 +50,10 @@ body {
   flex: 0 0 auto;
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
+  align-items: stretch;
   justify-content: space-between;
-  gap: 8px 12px;
-  padding: 6px 14px;
+  gap: 8px 10px;
+  padding: 6px 12px;
   background: linear-gradient(180deg, #171c26 0%, #0e1218 100%);
   border-bottom: 1.5px solid var(--hud-border);
   z-index: 2;
@@ -63,6 +67,7 @@ body {
 .hud-group {
   display: flex;
   flex-direction: column;
+  justify-content: center;
   gap: 3px;
   padding: 4px 10px;
   background: var(--hud-card);
@@ -72,8 +77,8 @@ body {
 }
 
 .hud-objective {
-  flex: 1 1 210px;
-  max-width: 340px;
+  flex: 1 1 260px;
+  max-width: 420px;
 }
 
 .hud-kicker {
@@ -213,7 +218,7 @@ body {
 #stage-wrap {
   position: relative;
   flex: 1 1 auto;
-  min-height: 0;
+  min-height: 180px;
   width: 100%;
   display: flex;
   align-items: center;
@@ -225,6 +230,8 @@ body {
   display: block;
   width: 100%;
   height: 100%;
+  touch-action: none;
+  -webkit-tap-highlight-color: transparent;
   cursor: default;
 }
 
@@ -268,7 +275,35 @@ body {
     gap: 4px;
   }
 
+  .hud-group {
+    padding: 3px 6px;
+  }
+
+  .hud-badge,
+  .hud-pill,
+  .hud-chip,
+  .hud-mono,
+  .hud-value,
+  .hud-btn {
+    font-size: 10px;
+    padding: 2px 5px;
+  }
+
   .hud-objective {
-    flex: 1 1 140px;
+    flex: 1 1 150px;
+    max-width: none;
+  }
+}
+
+@media (max-width: 540px), (max-height: 540px) {
+  #hud-player-pos,
+  #hud-batch-name,
+  #hud-act-total {
+    display: none;
+  }
+
+  .hud-bar {
+    padding: 3px 5px;
+    gap: 3px 5px;
   }
 }

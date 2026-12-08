@@ -806,8 +806,9 @@
       this.canvas = canvas;
       this.sound = sound;
       this.keys = new Set();
-      this.pointer = { x: 0, y: 0, down: false, clicked: false };
+      this.pointer = { x: 0, y: 0, down: false, clicked: false, type: 'mouse' };
       this.justPressedKeys = new Set();
+      this.touchMoveTarget = null;
 
       // Logical stage transform (updated by resize)
       this.transform = { scale: 1, offsetX: 0, offsetY: 0 };
@@ -821,10 +822,15 @@
       this.transform.offsetY = offsetY;
     }
 
+    clearTouchTarget() {
+      this.touchMoveTarget = null;
+    }
+
     _toLogical(clientX, clientY) {
       const rect = this.canvas.getBoundingClientRect();
-      const x = (clientX - rect.left - this.transform.offsetX) / this.transform.scale;
-      const y = (clientY - rect.top - this.transform.offsetY) / this.transform.scale;
+      const scale = Math.max(0.01, this.transform.scale || 1);
+      const x = (clientX - rect.left - this.transform.offsetX) / scale;
+      const y = (clientY - rect.top - this.transform.offsetY) / scale;
       return { x, y };
     }
 
@@ -832,7 +838,7 @@
       window.addEventListener('keydown', (e) => {
         this.sound.unlock();
         const code = e.code;
-        if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(code)) {
+        if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Backspace'].includes(code)) {
           e.preventDefault();
         }
         if (!this.keys.has(code)) {
@@ -848,11 +854,12 @@
       window.addEventListener('blur', () => {
         this.keys.clear();
         this.pointer.down = false;
+        this.touchMoveTarget = null;
       });
 
-      window.addEventListener('pointerdown', () => {
-        this.sound.unlock();
-      });
+      const unlockHandler = () => this.sound.unlock();
+      window.addEventListener('pointerdown', unlockHandler, { passive: true });
+      window.addEventListener('touchend', unlockHandler, { passive: true });
 
       this.canvas.addEventListener('pointerdown', (e) => {
         this.sound.unlock();
@@ -861,17 +868,23 @@
         this.pointer.y = pos.y;
         this.pointer.down = true;
         this.pointer.clicked = true;
+        this.pointer.type = e.pointerType || 'mouse';
       });
 
       window.addEventListener('pointermove', (e) => {
         const pos = this._toLogical(e.clientX, e.clientY);
         this.pointer.x = pos.x;
         this.pointer.y = pos.y;
+        if (this.pointer.down && e.pointerType === 'touch' && pos.x >= 24 && pos.x <= 740 && pos.y >= 458 && pos.y <= 558) {
+          this.touchMoveTarget = { x: pos.x, y: pos.y };
+        }
       });
 
-      window.addEventListener('pointerup', () => {
+      const clearPointer = () => {
         this.pointer.down = false;
-      });
+      };
+      window.addEventListener('pointerup', clearPointer);
+      window.addEventListener('pointercancel', clearPointer);
     }
 
     consumeKeyPress(code) {
@@ -895,7 +908,7 @@
       this.pointer.clicked = false;
     }
 
-    getMovementVector() {
+    getMovementVector(player = null) {
       let dx = 0;
       let dy = 0;
       if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) dx -= 1;
@@ -903,12 +916,28 @@
       if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) dy -= 1;
       if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) dy += 1;
 
-      if (dx !== 0 && dy !== 0) {
-        const inv = 1 / Math.SQRT2;
-        dx *= inv;
-        dy *= inv;
+      if (dx !== 0 || dy !== 0) {
+        this.touchMoveTarget = null;
+        if (dx !== 0 && dy !== 0) {
+          const inv = 1 / Math.SQRT2;
+          dx *= inv;
+          dy *= inv;
+        }
+        return { dx, dy };
       }
-      return { dx, dy };
+
+      if (player && this.touchMoveTarget) {
+        const tx = this.touchMoveTarget.x - player.x;
+        const ty = this.touchMoveTarget.y - player.y;
+        const dist = Math.hypot(tx, ty);
+        if (dist <= 6) {
+          this.touchMoveTarget = null;
+          return { dx: 0, dy: 0 };
+        }
+        return { dx: tx / dist, dy: ty / dist };
+      }
+
+      return { dx: 0, dy: 0 };
     }
 
     isHoldingBellows(player = null) {
@@ -999,7 +1028,7 @@
       this.workTimer = Math.max(0, this.workTimer - dt);
       this._stepDustCooldown = Math.max(0, this._stepDustCooldown - dt);
 
-      const move = canMove ? input.getMovementVector() : { dx: 0, dy: 0 };
+      const move = canMove ? input.getMovementVector(this) : { dx: 0, dy: 0 };
 
       if (move.dx !== 0) {
         this.facing = move.dx > 0 ? 1 : -1;
@@ -2447,7 +2476,12 @@
         const pushRes = CollisionSystem.resolveMovement(this.player, cartStep, 0, staticCols);
         if (pushRes.hitX || CollisionSystem.intersects(this.player.getBounds(), this.conveyorCartCollider)) {
           CollisionSystem.resolveMovement(this.player, 0, 15, staticCols);
+          if (CollisionSystem.intersects(this.player.getBounds(), this.conveyorCartCollider)) {
+            CollisionSystem.resolveMovement(this.player, 0, -24, staticCols);
+          }
         }
+        this.player.x = MathUtils.clamp(this.player.x, CONFIG.PLAYER.MIN_X, CONFIG.PLAYER.MAX_X);
+        this.player.y = MathUtils.clamp(this.player.y, CONFIG.PLAYER.MIN_Y, CONFIG.PLAYER.MAX_Y);
       }
 
       const beltTrackZone = { x: 468, y: 478, w: 192, h: 20 };
@@ -2482,7 +2516,12 @@
           const pushRes = CollisionSystem.resolveMovement(this.player, shuttleStep, 0, staticCols);
           if (pushRes.hitX || CollisionSystem.intersects(this.player.getBounds(), this.shuttleCartCollider)) {
             CollisionSystem.resolveMovement(this.player, 0, 15, staticCols);
+            if (CollisionSystem.intersects(this.player.getBounds(), this.shuttleCartCollider)) {
+              CollisionSystem.resolveMovement(this.player, 0, -24, staticCols);
+            }
           }
+          this.player.x = MathUtils.clamp(this.player.x, CONFIG.PLAYER.MIN_X, CONFIG.PLAYER.MAX_X);
+          this.player.y = MathUtils.clamp(this.player.y, CONFIG.PLAYER.MIN_Y, CONFIG.PLAYER.MAX_Y);
         }
 
         const shuttleTrackZone = { x: 186, y: 514, w: 234, h: 20 };
@@ -7056,6 +7095,10 @@
       this._loop = this._loop.bind(this);
 
       window.addEventListener('resize', this._resize);
+      window.addEventListener('orientationchange', this._resize);
+      if (window.visualViewport) {
+        window.visualViewport.addEventListener('resize', this._resize);
+      }
       if (typeof ResizeObserver === 'function' && this.stageEl) {
         this._stageObserver = new ResizeObserver(this._resize);
         this._stageObserver.observe(this.stageEl);
@@ -7065,6 +7108,7 @@
           this.sound.unlock();
           this.sound.toggleMute();
           this.hud.sync(this.sim);
+          this.hud.el.soundBtn.blur();
         });
       }
       document.addEventListener('visibilitychange', () => {
@@ -7490,9 +7534,15 @@
         }
       } else if (clicked) {
         if (MathUtils.pointInRect(px, py, CONFIG.CONTROLS.seal)) {
-          this.sim.sealLeakAt(0, 0, true);
+          const acted = this.sim.sealLeakAt(0, 0, true) || this.sim.breakCrustAt(0, 0, true);
+          if (!acted) {
+            this.sim.player.triggerWorkAction();
+          }
         } else {
-          this.sim.sealLeakAt(px, py, false) || this.sim.breakCrustAt(px, py, false);
+          const acted = this.sim.sealLeakAt(px, py, false) || this.sim.breakCrustAt(px, py, false);
+          if (!acted && px >= 24 && px <= 740 && py >= 458 && py <= 558) {
+            this.input.touchMoveTarget = { x: px, y: py };
+          }
         }
       }
     }
@@ -7506,6 +7556,9 @@
       const dt = Math.min(Math.max(rawDt, 0), CONFIG.MAX_DT);
 
       this._handleDiscreteInputs();
+      if (this.sim.state !== 'PLAYING') {
+        this.input.clearTouchTarget();
+      }
       this.sim.update(dt, this.input);
       this.input.endFrame();
       this.hud.sync(this.sim);
@@ -7531,8 +7584,11 @@
     }
 
     resetState(status = 'TITLE') {
+      this.input.clearTouchTarget();
       this.sim.resetRun();
       const next = this.sim.resetState(status);
+      this.sim._captureLevelSnapshot();
+      this.sim.updateState(0);
       this.hud.sync(this.sim);
       return next;
     }
