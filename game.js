@@ -68,7 +68,7 @@
         surgeStrength: 19,
       },
       {
-        name: 'COBALT STEEL',
+        name: 'CONVEYOR BAY · COBALT STEEL',
         moltenColor: '#ff5126',
         moltenCore: '#fff0b3',
         targetMin: 40,
@@ -77,7 +77,7 @@
         driftSpeed: 0.72,
         smeltRate: 9.8,
         reagentInterval: 5.8,
-        surgeStrength: 25,
+        surgeStrength: 24,
       },
       {
         name: 'AETHER BRASS',
@@ -154,7 +154,7 @@
     LEVEL_TANKS: [
       { blastTank: 66, condenserN2: 38, condenserHg: 52, reserveTank: 52 },
       { blastTank: 88, condenserN2: 34, condenserHg: 84, reserveTank: 34 },
-      { blastTank: 24, condenserN2: 32, condenserHg: 26, reserveTank: 36 },
+      { blastTank: 28, condenserN2: 86, condenserHg: 32, reserveTank: 82 },
       { blastTank: 90, condenserN2: 26, condenserHg: 82, reserveTank: 28 },
       { blastTank: 22, condenserN2: 86, condenserHg: 26, reserveTank: 82 },
     ],
@@ -249,6 +249,7 @@
           entity.x += stepX;
           let boxX = CollisionSystem.getEntityBounds(entity);
           for (const solid of colliders) {
+            if (solid.active === false) continue;
             if (!CollisionSystem.intersects(boxX, solid)) continue;
             if (stepX > 0) {
               entity.x = solid.x - boxX.w * 0.5;
@@ -267,6 +268,7 @@
           entity.y += stepY;
           let boxY = CollisionSystem.getEntityBounds(entity);
           for (const solid of colliders) {
+            if (solid.active === false) continue;
             if (!CollisionSystem.intersects(boxY, solid)) continue;
             if (stepY > 0) {
               entity.y = solid.y;
@@ -1257,11 +1259,15 @@
         conveyorDirections: {
           upperFeed: 1,
           lowerOutput: 1,
+          frontShuttle: 0,
           upperSpeed: 36,
           lowerSpeed: 28,
           upperOffset: 0,
           lowerOffset: 0,
+          shuttleOffset: 0,
           cartX: 520,
+          shuttleCartX: 350,
+          shuttleActive: false,
           activationsToReverse: 3,
         },
         coolingTimers: {
@@ -1367,11 +1373,17 @@
       // Conveyor directions, smooth integrated offsets, & reversal countdown
       stateObj.conveyorDirections.upperFeed = sim.state === 'PAUSED' ? 0 : sim.conveyorDirection;
       stateObj.conveyorDirections.lowerOutput = sim.state === 'PAUSED' ? 0 : sim.conveyorDirection;
+      stateObj.conveyorDirections.frontShuttle = sim.state === 'PAUSED'
+        ? 0
+        : (sim.batchIndex >= 2 ? -sim.conveyorDirection : 0);
       stateObj.conveyorDirections.upperSpeed = 36 + Math.min(20, sim.batchesCompleted * 3);
       stateObj.conveyorDirections.lowerSpeed = sim.batchBannerTimer > 0 ? 54 : 28;
       stateObj.conveyorDirections.upperOffset = sim.upperConveyorOffset;
       stateObj.conveyorDirections.lowerOffset = sim.lowerConveyorOffset;
+      stateObj.conveyorDirections.shuttleOffset = sim.shuttleConveyorOffset;
       stateObj.conveyorDirections.cartX = sim.conveyorCart.x;
+      stateObj.conveyorDirections.shuttleCartX = sim.shuttleCart.x;
+      stateObj.conveyorDirections.shuttleActive = sim.batchIndex >= 2;
       stateObj.conveyorDirections.activationsToReverse = 3 - (stateObj.activationCount.manometer % 3);
 
       // Score & progress
@@ -1420,6 +1432,17 @@
         'CONVEYOR CART'
       );
       this.colliders.push(this.conveyorCartCollider);
+      this.shuttleCart = { x: 350, y: 517, w: 32, h: 14 };
+      this.shuttleCartCollider = CollisionSystem.createBox(
+        this.shuttleCart.x,
+        this.shuttleCart.y,
+        this.shuttleCart.w,
+        this.shuttleCart.h,
+        'obstacle',
+        'SHUTTLE CART'
+      );
+      this.shuttleCartCollider.active = false;
+      this.colliders.push(this.shuttleCartCollider);
       this.showColliders = false;
 
       this.bestScore = this._loadBestScore();
@@ -1467,6 +1490,11 @@
           this.particles.spawnSpark(604, 432, '#4cc9f0', 10);
           this.particles.spawnText(140, 118, `BELT ${dirTag}`, '#4cc9f0');
           this.particles.spawnText(604, 408, `CONVEYORS REVERSED (${dirTag})`, '#4cc9f0');
+          if (this.batchIndex >= 2) {
+            const shuttleTag = this.conveyorDirection > 0 ? '<< REV' : 'FWD >>';
+            this.particles.spawnSpark(302, 524, '#ffd166', 10);
+            this.particles.spawnText(302, 506, `SHUTTLE ${shuttleTag}`, '#ffd166');
+          }
         }
       }
     }
@@ -1535,10 +1563,14 @@
       this.conveyorDirection = 1;
       this.upperConveyorOffset = 0;
       this.lowerConveyorOffset = 0;
+      this.shuttleConveyorOffset = 0;
       this._lastTrimDir = 0;
       this.conveyorReversalFlash = 0;
       this.conveyorCart.x = 520;
       this.conveyorCartCollider.x = 520;
+      this.shuttleCart.x = 350;
+      this.shuttleCartCollider.x = 350;
+      this.shuttleCartCollider.active = false;
 
       this.manometer.reset();
       this.tankNetwork.reset(0);
@@ -1567,8 +1599,12 @@
       this.conveyorDirection = 1;
       this._lastTrimDir = 0;
       this.conveyorReversalFlash = 0;
+      this.shuttleConveyorOffset = 0;
       this.conveyorCart.x = 520;
       this.conveyorCartCollider.x = 520;
+      this.shuttleCart.x = 350;
+      this.shuttleCartCollider.x = 350;
+      this.shuttleCartCollider.active = this.batchIndex >= 2;
       for (const leak of this.leaks) {
         leak.active = false;
         leak.age = 0;
@@ -1763,7 +1799,7 @@
       }
       this._lastTrimDir = trimDir;
 
-      // 1B. Conveyor Motion, Dynamic Cart Collider & Directional Belt Carry Interactions
+      // 1B. Conveyor Motion, Dynamic Cart Colliders & Directional Belt Carry Interactions
       const upperSpeed = 36 + Math.min(20, this.batchesCompleted * 3);
       const lowerSpeed = this.batchBannerTimer > 0 ? 54 : 28;
       this.upperConveyorOffset += this.conveyorDirection * upperSpeed * dt;
@@ -1795,6 +1831,40 @@
         CollisionSystem.resolveMovement(this.player, beltCarry, 0, this.colliders);
         this.player.x = MathUtils.clamp(this.player.x, CONFIG.PLAYER.MIN_X, CONFIG.PLAYER.MAX_X);
         this.player.y = MathUtils.clamp(this.player.y, CONFIG.PLAYER.MIN_Y, CONFIG.PLAYER.MAX_Y);
+      }
+
+      // Level 3+: Second Front Shuttle Conveyor Belt (x=186..418, y=516..532) & Moving Shuttle Cart
+      const shuttleActive = this.batchIndex >= 2;
+      this.shuttleCartCollider.active = shuttleActive;
+      if (shuttleActive) {
+        const shuttleDir = -this.conveyorDirection;
+        const shuttleSpeed = lowerSpeed * 1.35;
+        this.shuttleConveyorOffset += shuttleDir * shuttleSpeed * dt;
+
+        const shuttleStep = shuttleDir * lowerSpeed * 1.45 * dt;
+        this.shuttleCart.x += shuttleStep;
+        if (this.shuttleCart.x > 382) this.shuttleCart.x = 190;
+        if (this.shuttleCart.x < 190) this.shuttleCart.x = 382;
+        this.shuttleCartCollider.x = this.shuttleCart.x;
+
+        if (CollisionSystem.intersects(this.player.getBounds(), this.shuttleCartCollider)) {
+          const staticCols = this.colliders.filter((c) => c !== this.shuttleCartCollider);
+          const pushRes = CollisionSystem.resolveMovement(this.player, shuttleStep, 0, staticCols);
+          if (pushRes.hitX || CollisionSystem.intersects(this.player.getBounds(), this.shuttleCartCollider)) {
+            CollisionSystem.resolveMovement(this.player, 0, 15, staticCols);
+          }
+        }
+
+        const shuttleTrackZone = { x: 186, y: 514, w: 234, h: 20 };
+        const touchingShuttle =
+          CollisionSystem.intersects(this.player.getBounds(), shuttleTrackZone) ||
+          this.player.lastCollisionHits.some((h) => h.label === 'SHUTTLE CART');
+        if (touchingShuttle) {
+          const shuttleCarry = shuttleDir * lowerSpeed * 1.2 * dt;
+          CollisionSystem.resolveMovement(this.player, shuttleCarry, 0, this.colliders);
+          this.player.x = MathUtils.clamp(this.player.x, CONFIG.PLAYER.MIN_X, CONFIG.PLAYER.MAX_X);
+          this.player.y = MathUtils.clamp(this.player.y, CONFIG.PLAYER.MIN_Y, CONFIG.PLAYER.MAX_Y);
+        }
       }
 
       if (holdingBellows && !this._wasHoldingBellows) {
@@ -2091,15 +2161,18 @@
         this.integrity = Math.min(100, this.integrity + 18);
         this.batchBannerText = this.batchIndex === 1
           ? `STARTER COMPLETE! +${bonus} · ALL 4 TANKS ONLINE`
-          : `BATCH ${String(this.batchesCompleted).padStart(2, '0')} POURED  +${bonus}`;
+          : this.batchIndex === 2
+            ? `LEVEL 3 ONLINE! +${bonus} · MULTI-BELT NODE BAY`
+            : `BATCH ${String(this.batchesCompleted).padStart(2, '0')} POURED  +${bonus}`;
         this.batchBannerTimer = 2.4;
         this.sound.playBatchComplete();
         this.particles.spawnSpark(300, 360, '#ffd166', 24);
         this.particles.spawnText(300, 295, `EQUALIZED! +${bonus}`, '#ffd166');
         this.gameState.coolingTimers.slagQuench = 2.0;
         this.tankNetwork.initForLevel(this.batchIndex);
-        if (this.batchIndex === 1) {
-          // Give player clean breathing time to read the 4-tank interlock schematic on entering Level 2
+        this.shuttleCartCollider.active = this.batchIndex >= 2;
+        if (this.batchIndex === 1 || this.batchIndex === 2) {
+          // Give player clean breathing time to read Level 2 interlocks or Level 3 conveyor layout
           this.reagentTimer = 5.5;
           this.leakSpawnCooldown = 8.5;
         }
@@ -2195,6 +2268,12 @@
         this.sim.tankNetwork.maxBlowoutRisk === 0
       ) {
         this._drawLevel2GuideBanner(ctx, W);
+      } else if (
+        this.sim.batchIndex === 2 &&
+        this.sim.state === 'PLAYING' &&
+        this.sim.tankNetwork.maxBlowoutRisk === 0
+      ) {
+        this._drawLevel3GuideBanner(ctx, W);
       }
 
       if (this.sim.tankNetwork.maxBlowoutRisk > 0 && this.sim.state === 'PLAYING') {
@@ -2770,6 +2849,19 @@
       ctx.fillRect(58, 148, 8, 34);
       ctx.fillRect(194, 148, 8, 34);
 
+      // Upper conveyor direction badge
+      const upRev = conv.upperFeed < 0;
+      ctx.fillStyle = 'rgba(13, 17, 23, 0.9)';
+      this._roundRect(ctx, 84, 150, 88, 14, 3);
+      ctx.fill();
+      ctx.strokeStyle = upRev ? '#4cc9f0' : '#4a5568';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.font = 'bold 9px Consolas, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = upRev ? '#4cc9f0' : '#7ae582';
+      ctx.fillText(upRev ? '<< REV FEED' : 'FWD FEED >>', 128, 160);
+
       // 2. Lower Ingot Output Conveyor (x=472..736, y=424)
       drawBelt(472, 424, 264, 18, conv.lowerOffset, conv.lowerOutput, '#c89242');
       // Conveyor legs down to floor plinth
@@ -2876,6 +2968,49 @@
         ctx.stroke();
       }
       ctx.restore();
+
+      // Right-strip illuminated direction cap badge
+      ctx.fillStyle = rev ? '#4cc9f0' : '#7ae582';
+      ctx.font = 'bold 9px Consolas, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(rev ? '<<' : '>>', 478, 491);
+      ctx.fillText(rev ? '<<' : '>>', 648, 491);
+
+      // Level 3+: Second Front Shuttle Conveyor Belt (x=186..418, y=516..532)
+      if (conv.shuttleActive) {
+        const sDir = conv.frontShuttle >= 0 ? 1 : -1;
+        const sRev = conv.frontShuttle < 0;
+        const sShift = ((conv.shuttleOffset % 20) + 20) % 20;
+
+        ctx.fillStyle = '#181e27';
+        ctx.fillRect(186, 516, 232, 16);
+        ctx.strokeStyle = sRev ? '#2f6c8a' : '#8b6a3e';
+        ctx.lineWidth = 1.4;
+        ctx.strokeRect(186, 516, 232, 16);
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(187, 517, 230, 14);
+        ctx.clip();
+        ctx.strokeStyle = sRev ? 'rgba(76, 201, 240, 0.72)' : 'rgba(255, 183, 3, 0.72)';
+        ctx.lineWidth = 1.8;
+        for (let sx = 170 + sShift; sx < 434; sx += 20) {
+          ctx.beginPath();
+          ctx.moveTo(sx - 4 * sDir, 520);
+          ctx.lineTo(sx + 3 * sDir, 524);
+          ctx.lineTo(sx - 4 * sDir, 528);
+          ctx.stroke();
+        }
+        ctx.restore();
+
+        // Clear end-cap direction beacons on Front Shuttle Conveyor
+        ctx.fillStyle = 'rgba(13, 17, 23, 0.92)';
+        ctx.fillRect(268, 533, 68, 12);
+        ctx.fillStyle = sRev ? '#4cc9f0' : '#ffd166';
+        ctx.font = 'bold 8px Consolas, monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(sRev ? '<< SHUTTLE' : 'SHUTTLE >>', 302, 542);
+      }
 
       // Front steel edge beam & hazard trim (y=544..558)
       ctx.fillStyle = '#2b323f';
@@ -4055,24 +4190,27 @@
         { bottomY: 524, draw: () => this._drawSupplyCrateProp(ctx) },
         { bottomY: this.sim.player.y, draw: () => this._drawWorker(ctx) },
       ];
+      if (this.sim.batchIndex >= 2) {
+        items.push({
+          bottomY: this.sim.shuttleCart.y + this.sim.shuttleCart.h,
+          draw: () => this._drawShuttleCartProp(ctx),
+        });
+      }
       items.sort((a, b) => a.bottomY - b.bottomY);
       for (const item of items) {
         item.draw();
       }
     }
 
-    _drawConveyorCartProp(ctx) {
-      const cart = this.sim.conveyorCart;
-      const conv = this.sim.gameState.conveyorDirections;
-      const rev = conv.lowerOutput < 0;
-      const dir = conv.lowerOutput >= 0 ? 1 : -1;
+    _drawMovingCart(ctx, cart, direction, cargoColor) {
+      const rev = direction < 0;
+      const dir = direction >= 0 ? 1 : -1;
 
       ctx.fillStyle = 'rgba(0,0,0,0.42)';
       ctx.beginPath();
       ctx.ellipse(cart.x + cart.w * 0.5, cart.y + cart.h, 17, 4, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      // Cart chassis (collider: cart.x..cart.x+32, cart.y..cart.y+14)
       ctx.fillStyle = '#2e3645';
       this._roundRect(ctx, cart.x, cart.y - 4, cart.w, cart.h, 3);
       ctx.fill();
@@ -4080,14 +4218,12 @@
       ctx.lineWidth = 1.4;
       ctx.stroke();
 
-      // Warm ore/ingot cargo on cart
-      ctx.fillStyle = '#d89b48';
+      ctx.fillStyle = cargoColor;
       ctx.fillRect(cart.x + 5, cart.y - 9, cart.w - 10, 6);
       ctx.strokeStyle = '#1e160c';
       ctx.lineWidth = 1;
       ctx.strokeRect(cart.x + 5, cart.y - 9, cart.w - 10, 6);
 
-      // Directional arrow indicator on cart front/side
       const midX = cart.x + cart.w * 0.5;
       const midY = cart.y + 3;
       ctx.fillStyle = rev ? '#4cc9f0' : '#7ae582';
@@ -4098,13 +4234,22 @@
       ctx.closePath();
       ctx.fill();
 
-      // Rollers/wheels
       for (const wx of [cart.x + 6, cart.x + cart.w - 6]) {
         ctx.fillStyle = '#6c7789';
         ctx.beginPath();
         ctx.arc(wx, cart.y + cart.h - 2, 3, 0, Math.PI * 2);
         ctx.fill();
       }
+    }
+
+    _drawConveyorCartProp(ctx) {
+      const conv = this.sim.gameState.conveyorDirections;
+      this._drawMovingCart(ctx, this.sim.conveyorCart, conv.lowerOutput, '#d89b48');
+    }
+
+    _drawShuttleCartProp(ctx) {
+      const conv = this.sim.gameState.conveyorDirections;
+      this._drawMovingCart(ctx, this.sim.shuttleCart, conv.frontShuttle, '#ff7b29');
     }
 
     _drawSlagBollard(ctx) {
@@ -4255,6 +4400,7 @@
       ctx.textAlign = 'left';
 
       for (const box of this.sim.colliders) {
+        if (box.active === false) continue;
         const col = palette[box.kind] || '#ffffff';
         ctx.strokeStyle = col;
         ctx.fillStyle = 'rgba(255, 255, 255, 0.06)';
@@ -4763,6 +4909,52 @@
         detail = tn.siphonMode
           ? `SIPHON ON · Trim [Z/X] to equalize · Tap [T] ${tn.currentAuxTap.short}`
           : `Watch AUX TUBE ([T] ${tn.currentAuxTap.short}) · Engage [G] SIPHON`;
+        accent = '#4cc9f0';
+      }
+
+      const gx = 366;
+      const gy = 82;
+      const gw = 382;
+      const gh = 44;
+
+      ctx.save();
+      ctx.fillStyle = 'rgba(13, 18, 26, 0.92)';
+      this._roundRect(ctx, gx, gy, gw, gh, 7);
+      ctx.fill();
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+
+      ctx.textAlign = 'center';
+      ctx.fillStyle = accent;
+      ctx.font = 'bold 11px Consolas, monospace';
+      ctx.fillText(title, gx + gw * 0.5, gy + 16);
+
+      ctx.fillStyle = '#e5dcc8';
+      ctx.font = '11px Consolas, monospace';
+      ctx.fillText(detail, gx + gw * 0.5, gy + 34);
+      ctx.restore();
+    }
+
+    _drawLevel3GuideBanner(ctx, _W) {
+      const tn = this.sim.tankNetwork;
+      const gs = this.sim.gameState;
+      const conv = gs.conveyorDirections;
+      const rem = 3 - (gs.activationCount.manometer % 3);
+      const outDir = conv.lowerOutput < 0 ? '<< REV' : 'FWD >>';
+      const shDir = conv.frontShuttle < 0 ? '<< REV' : 'FWD >>';
+
+      let title = `LVL 3 · MULTI-BELT BAY · REVERSE IN ${rem}/3 ACT`;
+      let detail = `Shuttle ${shDir} | Output ${outDir} · Balance N2/RES->B/HG`;
+      let accent = '#ffd166';
+
+      if (tn.allSafe && tn.tankSpread <= CONFIG.EQ_TOLERANCE_KPA) {
+        title = `NODES BALANCED · REV IN ${rem}/3 MANO ACT`;
+        detail = 'Ride/dodge belts cleanly while holding GREEN BAND!';
+        accent = '#7ae582';
+      } else if (this.sim.conveyorReversalFlash > 0) {
+        title = '3RD MANOMETER ACTIVATION · BELTS REVERSED!';
+        detail = `Shuttle now ${shDir} | Output now ${outDir} — adjust route`;
         accent = '#4cc9f0';
       }
 
