@@ -153,6 +153,29 @@
       pause: { x: 1158, y: 20, w: 46, h: 36 },
     },
 
+    MENU: {
+      panel: { x: 290, y: 120, w: 700, h: 454 },
+      playFull: { x: 410, y: 268, w: 460, h: 48 },
+      playSplit: { x: 370, y: 268, w: 260, h: 48 },
+      continueBtn: { x: 650, y: 268, w: 260, h: 48 },
+      instructionsBtn: { x: 410, y: 328, w: 460, h: 44 },
+      soundBtn: { x: 410, y: 382, w: 460, h: 44 },
+      creditsBtn: { x: 410, y: 436, w: 460, h: 44 },
+      backBtn: { x: 525, y: 506, w: 230, h: 42 },
+      muteToggle: { x: 430, y: 222, w: 420, h: 40 },
+      masterDec: { x: 430, y: 276, w: 46, h: 36 },
+      masterBar: { x: 486, y: 276, w: 308, h: 36 },
+      masterInc: { x: 804, y: 276, w: 46, h: 36 },
+      ambDec: { x: 430, y: 326, w: 46, h: 36 },
+      ambBar: { x: 486, y: 326, w: 308, h: 36 },
+      ambInc: { x: 804, y: 326, w: 46, h: 36 },
+      sfxDec: { x: 430, y: 376, w: 46, h: 36 },
+      sfxBar: { x: 486, y: 376, w: 308, h: 36 },
+      sfxInc: { x: 804, y: 376, w: 46, h: 36 },
+      testSound: { x: 495, y: 430, w: 290, h: 38 },
+      pauseMenuBtn: { x: 490, y: 436, w: 300, h: 36 },
+    },
+
     // Pipe valve handwheel hitboxes on the foundry schematic
     PIPE_VALVES: [
       { id: 'v1', x: 156, y: 312, r: 22, label: 'V1' },
@@ -309,7 +332,13 @@
   class SoundEngine {
     constructor() {
       this.ctx = null;
+      this.audioStorageKey = 'crucible_manometer_audio_v1';
       this.muted = false;
+      this.masterVolume = 0.9;
+      this.ambienceVolume = 0.85;
+      this.sfxVolume = 0.9;
+      this._loadAudioSettings();
+
       this.masterGain = null;
       this.steamGain = null;
       this.rumbleGain = null;
@@ -319,6 +348,75 @@
       this.initialized = false;
       this.unlockedByUser = false;
       this._alarmCooldown = 0;
+    }
+
+    _loadAudioSettings() {
+      try {
+        const raw = localStorage.getItem(this.audioStorageKey);
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') return;
+        this.muted = Boolean(parsed.muted);
+        if (typeof parsed.masterVolume === 'number') {
+          this.masterVolume = MathUtils.clamp(parsed.masterVolume, 0, 1);
+        }
+        if (typeof parsed.ambienceVolume === 'number') {
+          this.ambienceVolume = MathUtils.clamp(parsed.ambienceVolume, 0, 1);
+        }
+        if (typeof parsed.sfxVolume === 'number') {
+          this.sfxVolume = MathUtils.clamp(parsed.sfxVolume, 0, 1);
+        }
+      } catch (_) {
+        // Ignore storage restrictions
+      }
+    }
+
+    _saveAudioSettings() {
+      try {
+        localStorage.setItem(
+          this.audioStorageKey,
+          JSON.stringify({
+            muted: this.muted,
+            masterVolume: this.masterVolume,
+            ambienceVolume: this.ambienceVolume,
+            sfxVolume: this.sfxVolume,
+          })
+        );
+      } catch (_) {
+        // Ignore storage restrictions
+      }
+    }
+
+    _applyMasterGain() {
+      if (this.masterGain && this.ctx) {
+        this.masterGain.gain.setTargetAtTime(
+          this.muted ? 0 : this.masterVolume,
+          this.ctx.currentTime,
+          0.03
+        );
+      }
+    }
+
+    setMasterVolume(val) {
+      this.masterVolume = MathUtils.clamp(Math.round(val * 20) / 20, 0, 1);
+      if (this.masterVolume > 0 && this.muted) {
+        this.muted = false;
+      }
+      this._applyMasterGain();
+      this._saveAudioSettings();
+      return this.masterVolume;
+    }
+
+    setAmbienceVolume(val) {
+      this.ambienceVolume = MathUtils.clamp(Math.round(val * 20) / 20, 0, 1);
+      this._saveAudioSettings();
+      return this.ambienceVolume;
+    }
+
+    setSfxVolume(val) {
+      this.sfxVolume = MathUtils.clamp(Math.round(val * 20) / 20, 0, 1);
+      this._saveAudioSettings();
+      return this.sfxVolume;
     }
 
     unlock() {
@@ -346,7 +444,7 @@
       if (!this.ctx) return;
 
       this.masterGain = this.ctx.createGain();
-      this.masterGain.gain.value = this.muted ? 0 : 0.9;
+      this.masterGain.gain.value = this.muted ? 0 : this.masterVolume;
       this.masterGain.connect(this.ctx.destination);
 
       // Shared white noise buffer for steam vents, bellows air rush & blowout hiss
@@ -447,12 +545,11 @@
 
     toggleMute() {
       this.muted = !this.muted;
-      if (this.masterGain && this.ctx) {
-        this.masterGain.gain.setTargetAtTime(this.muted ? 0 : 0.9, this.ctx.currentTime, 0.03);
-      }
+      this._applyMasterGain();
       if (this.muted) {
         this.setContinuous(0, 0, 0, 0);
       }
+      this._saveAudioSettings();
       return this.muted;
     }
 
@@ -460,10 +557,11 @@
       if (!this.ctx || !this.unlockedByUser || !this.steamGain || !this.rumbleGain) return;
       const now = this.ctx.currentTime;
       const active = !this.muted;
-      const s = active ? MathUtils.clamp(steamLevel, 0, 1) * 0.14 : 0;
-      const r = active ? MathUtils.clamp(rumbleLevel, 0, 1) * 0.11 : 0;
-      const a = active ? MathUtils.clamp(ambienceLevel, 0, 1) * 0.06 : 0;
-      const c = active ? MathUtils.clamp(conveyorLevel, 0, 1) * 0.028 : 0;
+      const ambScale = this.ambienceVolume;
+      const s = active ? MathUtils.clamp(steamLevel, 0, 1) * 0.14 * ambScale : 0;
+      const r = active ? MathUtils.clamp(rumbleLevel, 0, 1) * 0.11 * ambScale : 0;
+      const a = active ? MathUtils.clamp(ambienceLevel, 0, 1) * 0.06 * ambScale : 0;
+      const c = active ? MathUtils.clamp(conveyorLevel, 0, 1) * 0.028 * ambScale : 0;
       this.steamGain.gain.setTargetAtTime(s, now, 0.05);
       this.rumbleGain.gain.setTargetAtTime(r, now, 0.08);
       if (this.ambienceGain) this.ambienceGain.gain.setTargetAtTime(a, now, 0.15);
@@ -471,7 +569,7 @@
     }
 
     playTone(freq, duration, type = 'sine', volume = 0.12, slideTo = null) {
-      if (this.muted || !this.ctx || !this.unlockedByUser) return;
+      if (this.muted || !this.ctx || !this.unlockedByUser || this.sfxVolume <= 0) return;
       const now = this.ctx.currentTime;
       const osc = this.ctx.createOscillator();
       const gain = this.ctx.createGain();
@@ -480,7 +578,7 @@
       if (slideTo !== null) {
         osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), now + duration);
       }
-      gain.gain.setValueAtTime(volume, now);
+      gain.gain.setValueAtTime(Math.max(0.0002, volume * this.sfxVolume), now);
       gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
       osc.connect(gain);
       gain.connect(this.masterGain || this.ctx.destination);
@@ -489,7 +587,7 @@
     }
 
     _playNoiseBurst(duration, centerFreq, q = 1.4, volume = 0.08, sweepTo = null) {
-      if (this.muted || !this.ctx || !this.unlockedByUser || !this.noiseBuffer) return;
+      if (this.muted || !this.ctx || !this.unlockedByUser || !this.noiseBuffer || this.sfxVolume <= 0) return;
       const now = this.ctx.currentTime;
       const src = this.ctx.createBufferSource();
       src.buffer = this.noiseBuffer;
@@ -501,13 +599,23 @@
       }
       filter.Q.value = q;
       const gain = this.ctx.createGain();
-      gain.gain.setValueAtTime(volume, now);
+      gain.gain.setValueAtTime(Math.max(0.0002, volume * this.sfxVolume), now);
       gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
       src.connect(filter);
       filter.connect(gain);
       gain.connect(this.masterGain || this.ctx.destination);
       src.start(now);
       src.stop(now + duration);
+    }
+
+    playMenuClick() {
+      this.playTone(540, 0.055, 'triangle', 0.09, 680);
+      this.playTone(260, 0.05, 'sine', 0.05, 190);
+    }
+
+    playTestChime() {
+      this.playTone(523.25, 0.14, 'triangle', 0.12);
+      setTimeout(() => this.playTone(783.99, 0.18, 'sine', 0.12), 80);
     }
 
     playClang() {
@@ -1652,6 +1760,10 @@
       this.progress = this._loadProgress();
       this.bestScore = this.progress.bestScore;
       this.state = 'TITLE'; // 'TITLE' | 'PLAYING' | 'PAUSED' | 'GAME_OVER'
+      this.menuPanel = 'MAIN'; // 'MAIN' | 'INSTRUCTIONS' | 'SOUND' | 'CREDITS'
+      this.menuTransition = 1;
+      this.menuFocusIndex = 0;
+      this.transitionAlpha = 0.65;
       this.time = 0;
 
       this._wasHoldingBellows = false;
@@ -1659,6 +1771,24 @@
       this.gameState = this.initState();
 
       this.resetRun();
+    }
+
+    setMenuPanel(panel) {
+      if (this.menuPanel === panel) return;
+      this.menuPanel = panel;
+      this.menuTransition = 0;
+      this.sound.playMenuClick();
+    }
+
+    returnToMenu() {
+      this.menuPanel = 'MAIN';
+      this.menuTransition = 0;
+      this.transitionAlpha = 0.85;
+      this.sound.setContinuous(0, 0, 0, 0);
+      this.sound.playMenuClick();
+      this.resetRun();
+      this.resetState('TITLE');
+      this.updateState(0);
     }
 
     initState() {
@@ -1944,6 +2074,8 @@
       this.peakPressure = 46;
       this.endlessUnlocked = false;
       this.lastPerformance = null;
+      this.menuPanel = 'MAIN';
+      this.transitionAlpha = 0.78;
 
       this._resetLevelEntities();
       this.resetState('PLAYING');
@@ -2061,6 +2193,8 @@
     }
 
     startGame() {
+      this.menuPanel = 'MAIN';
+      this.transitionAlpha = 0.78;
       this.resetRun();
       this.resetState('PLAYING');
       this._captureLevelSnapshot();
@@ -2154,9 +2288,11 @@
 
     update(dt, input) {
       this.time += dt;
+      this.menuTransition = Math.min(1, this.menuTransition + dt * 4.8);
+      this.transitionAlpha = Math.max(0, this.transitionAlpha - dt * 2.4);
 
       if (this.state === 'TITLE') {
-        // Gentle idle oscillation on title screen
+        // Gentle idle oscillation & industrial ambient FX on main menu
         this.pressure = 48 + Math.sin(this.time * 1.1) * 10;
         this.manometer.update(dt, this.pressure);
         this.tankNetwork.update(dt, {
@@ -2172,6 +2308,12 @@
         this.bellowsPower = 0.25 + 0.15 * Math.sin(this.time * 2);
         if (Math.random() < dt * 4) {
           this.particles.spawnBubble(MathUtils.randRange(225, 375), 390, '#ffba52');
+        }
+        if (Math.random() < dt * 2.5) {
+          this.particles.spawnSpark(MathUtils.randRange(180, 410), 452, '#ffb703', 1);
+        }
+        if (Math.random() < dt * 2.0) {
+          this.particles.spawnSteam(MathUtils.randRange(95, 160), 210, 12, -55, 7);
         }
         this.upperConveyorOffset += 36 * dt;
         this.lowerConveyorOffset += 28 * dt;
@@ -2797,6 +2939,7 @@
       this.sim = sim;
       this.input = input;
       this.sound = sound;
+      this._hoverMap = {};
     }
 
     render() {
@@ -2872,6 +3015,11 @@
         this._drawGameOverOverlay(ctx, W, H);
       } else if (this.sim.state === 'VICTORY') {
         this._drawVictoryOverlay(ctx, W, H);
+      }
+
+      if (this.sim.transitionAlpha > 0.005) {
+        ctx.fillStyle = `rgba(11, 13, 18, ${this.sim.transitionAlpha.toFixed(3)})`;
+        ctx.fillRect(0, 0, W, H);
       }
 
       ctx.restore();
@@ -5833,82 +5981,405 @@
       this._drawGuideCard(ctx, title, detail, accent);
     }
 
+    _drawGear(ctx, cx, cy, outerR, teeth, angle, fill = '#202633', stroke = '#6e5633') {
+      const innerR = outerR - 10;
+      const holeR = Math.max(8, outerR * 0.28);
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(angle);
+
+      ctx.beginPath();
+      for (let i = 0; i < teeth; i++) {
+        const a0 = (i / teeth) * Math.PI * 2;
+        const a1 = ((i + 0.25) / teeth) * Math.PI * 2;
+        const a2 = ((i + 0.5) / teeth) * Math.PI * 2;
+        const a3 = ((i + 0.75) / teeth) * Math.PI * 2;
+        if (i === 0) ctx.moveTo(Math.cos(a0) * innerR, Math.sin(a0) * innerR);
+        else ctx.lineTo(Math.cos(a0) * innerR, Math.sin(a0) * innerR);
+        ctx.lineTo(Math.cos(a1) * outerR, Math.sin(a1) * outerR);
+        ctx.lineTo(Math.cos(a2) * outerR, Math.sin(a2) * outerR);
+        ctx.lineTo(Math.cos(a3) * innerR, Math.sin(a3) * innerR);
+      }
+      ctx.closePath();
+      ctx.fillStyle = fill;
+      ctx.fill();
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(0, 0, innerR * 0.68, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(230, 194, 122, 0.22)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(0, 0, holeR, 0, Math.PI * 2);
+      ctx.fillStyle = '#0e1218';
+      ctx.fill();
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    _menuHoverAmount(key, rect, focused = false) {
+      const over = MathUtils.pointInRect(this.input.pointer.x, this.input.pointer.y, rect) || focused;
+      const prev = this._hoverMap[key] || 0;
+      const next = prev + ((over ? 1 : 0) - prev) * 0.22;
+      this._hoverMap[key] = next;
+      return next;
+    }
+
+    _drawMenuButton(ctx, key, rect, label, opts = {}) {
+      const { primary = false, accent = '#c5944c', focused = false } = opts;
+      const hAmt = this._menuHoverAmount(key, rect, focused);
+      const lift = hAmt * 2.5;
+      const bx = rect.x - lift;
+      const by = rect.y - lift * 0.5;
+      const bw = rect.w + lift * 2;
+      const bh = rect.h + lift;
+
+      ctx.save();
+      if (primary) {
+        const grad = ctx.createLinearGradient(bx, by, bx, by + bh);
+        grad.addColorStop(0, hAmt > 0.2 ? '#ffe394' : '#f2c15a');
+        grad.addColorStop(1, hAmt > 0.2 ? '#d99e32' : '#b8832d');
+        ctx.fillStyle = grad;
+        this._roundRect(ctx, bx, by, bw, bh, 9);
+        ctx.fill();
+        ctx.strokeStyle = focused ? '#ffffff' : '#ffe6a3';
+        ctx.lineWidth = 2 + hAmt;
+        ctx.stroke();
+
+        ctx.fillStyle = '#131720';
+        ctx.font = 'bold 16px Consolas, monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(label, rect.x + rect.w * 0.5, rect.y + rect.h * 0.5 + 6);
+      } else {
+        ctx.fillStyle = hAmt > 0.25 ? '#263042' : '#1b2230';
+        this._roundRect(ctx, bx, by, bw, bh, 8);
+        ctx.fill();
+        ctx.strokeStyle = focused ? '#ffd166' : hAmt > 0.2 ? accent : '#4b5568';
+        ctx.lineWidth = focused ? 2.4 : 1.6 + hAmt * 0.6;
+        ctx.stroke();
+
+        ctx.fillStyle = focused || hAmt > 0.35 ? '#ffd166' : '#e4ebf4';
+        ctx.font = 'bold 14px Consolas, monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(label, rect.x + rect.w * 0.5, rect.y + rect.h * 0.5 + 5);
+      }
+      ctx.restore();
+    }
+
+    _drawVolumeRow(ctx, key, label, value, decRect, barRect, incRect, muted = false) {
+      const pct = Math.round(value * 100);
+      ctx.save();
+      ctx.textAlign = 'left';
+      ctx.fillStyle = muted ? '#7e8999' : '#e6c27a';
+      ctx.font = 'bold 12px Consolas, monospace';
+      ctx.fillText(label, decRect.x, decRect.y - 5);
+
+      ctx.textAlign = 'right';
+      ctx.fillStyle = muted ? '#7e8999' : '#7ae582';
+      ctx.fillText(`${pct}%`, incRect.x + incRect.w, decRect.y - 5);
+      ctx.restore();
+
+      this._drawMenuButton(ctx, `${key}_dec`, decRect, '-', { accent: '#8ecae6' });
+      this._drawMenuButton(ctx, `${key}_inc`, incRect, '+', { accent: '#8ecae6' });
+
+      const hoverBar = MathUtils.pointInRect(this.input.pointer.x, this.input.pointer.y, barRect);
+      ctx.save();
+      ctx.fillStyle = '#0d1118';
+      this._roundRect(ctx, barRect.x, barRect.y, barRect.w, barRect.h, 7);
+      ctx.fill();
+      ctx.strokeStyle = hoverBar ? '#ffd166' : '#434d5f';
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+
+      const fillW = Math.max(0, (barRect.w - 8) * value);
+      if (fillW > 0) {
+        ctx.fillStyle = muted ? '#4b5568' : '#7ae582';
+        this._roundRect(ctx, barRect.x + 4, barRect.y + 6, fillW, barRect.h - 12, 4);
+        ctx.fill();
+      }
+      const knobX = barRect.x + 4 + fillW;
+      ctx.fillStyle = muted ? '#9aa5b4' : '#ffd166';
+      ctx.beginPath();
+      ctx.arc(knobX, barRect.y + barRect.h * 0.5, 7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
     _drawTitleOverlay(ctx, W, H) {
-      ctx.fillStyle = 'rgba(9, 11, 16, 0.72)';
+      // Dark foundry vignette + animated industrial gears & embers behind menu
+      const gradBg = ctx.createRadialGradient(W * 0.5, H * 0.55, 110, W * 0.5, H * 0.5, 680);
+      gradBg.addColorStop(0, 'rgba(28, 18, 12, 0.56)');
+      gradBg.addColorStop(1, 'rgba(7, 9, 14, 0.84)');
+      ctx.fillStyle = gradBg;
       ctx.fillRect(0, 0, W, H);
 
-      const prog = this.sim.progress || { bestScore: 0, highestLevel: 1, totalClears: 0, bestAccuracyPct: 0 };
-      const canContinue = prog.highestLevel > 1;
-      const cw = 640;
-      const ch = 368;
-      const cx = (W - cw) / 2;
-      const cy = (H - ch) / 2;
+      const t = this.sim.time;
+      // Animated flanking industrial cogwheels
+      this._drawGear(ctx, 142, 240, 74, 12, t * 0.35, '#191f2b', '#6d5330');
+      this._drawGear(ctx, 224, 336, 46, 8, -t * 0.525 + 0.3, '#1b2230', '#8b683b');
+      this._drawGear(ctx, 1138, 250, 76, 12, -t * 0.32, '#191f2b', '#6d5330');
+      this._drawGear(ctx, 1054, 348, 48, 8, t * 0.48, '#1b2230', '#8b683b');
 
-      ctx.fillStyle = '#151922';
+      // Subtle rising foundry ember sparks around the menu frame
+      for (let i = 0; i < 14; i++) {
+        const seed = i * 1.73;
+        const px = 120 + ((i * 89 + Math.sin(t * 0.8 + seed) * 24) % (W - 240));
+        const py = H - ((t * (28 + (i % 4) * 9) + i * 58) % (H - 80));
+        const alpha = 0.25 + 0.35 * Math.sin(t * 3 + seed);
+        ctx.fillStyle = i % 3 === 0 ? `rgba(76, 201, 240, ${alpha.toFixed(2)})` : `rgba(255, 183, 3, ${alpha.toFixed(2)})`;
+        ctx.beginPath();
+        ctx.arc(px, py, (i % 2) + 1.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      const panelRect = CONFIG.MENU.panel;
+      const rawT = MathUtils.clamp(this.sim.menuTransition, 0, 1);
+      const ease = 1 - Math.pow(1 - rawT, 3);
+
+      ctx.save();
+      ctx.globalAlpha = ease;
+      ctx.translate(0, (1 - ease) * 14);
+
+      const { x: cx, y: cy, w: cw, h: ch } = panelRect;
+      const cardGrad = ctx.createLinearGradient(cx, cy, cx, cy + ch);
+      cardGrad.addColorStop(0, 'rgba(22, 27, 37, 0.96)');
+      cardGrad.addColorStop(1, 'rgba(14, 18, 25, 0.97)');
+      ctx.fillStyle = cardGrad;
       this._roundRect(ctx, cx, cy, cw, ch, 14);
       ctx.fill();
       ctx.strokeStyle = '#c5944c';
       ctx.lineWidth = 3;
       ctx.stroke();
 
-      ctx.textAlign = 'center';
-      ctx.fillStyle = '#ffd166';
-      ctx.font = 'bold 34px Consolas, monospace';
-      ctx.fillText('CRUCIBLE MANOMETER', W / 2, cy + 58);
-
-      ctx.fillStyle = '#9aa5b4';
-      ctx.font = '14px Consolas, monospace';
-      ctx.fillText('HIGH-PRESSURE ALCHEMICAL SMELTING', W / 2, cy + 84);
-
-      const lines = [
-        '• Open Tank Valves [1-4] & balance via Slag Trim [Z / X] + Siphon [G].',
-        '• Inspect node-pair ΔP [T] & equalize linked tanks in SAFE ranges.',
-        '• Use [Q] Bellows & [SPACE] Vent to hold Manometer in GREEN BAND.',
-        '• Move worker [WASD/Arrows]; seal PIPE LEAKS [F / Click] quickly.',
-      ];
-
-      ctx.textAlign = 'left';
-      ctx.fillStyle = '#dde5ed';
-      ctx.font = '14px Consolas, monospace';
-      lines.forEach((line, i) => {
-        ctx.fillText(line, cx + 44, cy + 128 + i * 28);
-      });
-
-      ctx.textAlign = 'center';
-      ctx.fillStyle = '#8ecae6';
-      ctx.font = 'bold 12px Consolas, monospace';
-      ctx.fillText(
-        `SAVED PROGRESS · BEST ${prog.bestScore} · HIGHEST LVL ${prog.highestLevel} · CLEARS ${prog.totalClears} · TOP ACC ${prog.bestAccuracyPct || 0}%`,
-        W / 2,
-        cy + 258
-      );
-
-      if (canContinue) {
-        const { titleStart, titleContinue } = CONFIG.CONTROLS;
-        const hoverStart = MathUtils.pointInRect(this.input.pointer.x, this.input.pointer.y, titleStart);
-        const hoverCont = MathUtils.pointInRect(this.input.pointer.x, this.input.pointer.y, titleContinue);
-
-        ctx.fillStyle = hoverStart ? '#e0b068' : '#c5944c';
-        this._roundRect(ctx, titleStart.x, titleStart.y, titleStart.w, titleStart.h, 8);
+      // Inner brass border & corner rivets
+      ctx.strokeStyle = 'rgba(230, 194, 122, 0.22)';
+      ctx.lineWidth = 1;
+      this._roundRect(ctx, cx + 8, cy + 8, cw - 16, ch - 16, 10);
+      ctx.stroke();
+      for (const [rx, ry] of [[cx + 18, cy + 18], [cx + cw - 18, cy + 18], [cx + 18, cy + ch - 18], [cx + cw - 18, cy + ch - 18]]) {
+        ctx.fillStyle = '#8b6a3b';
+        ctx.beginPath();
+        ctx.arc(rx, ry, 4, 0, Math.PI * 2);
         ctx.fill();
-        ctx.fillStyle = '#12161e';
-        ctx.font = 'bold 15px Consolas, monospace';
-        ctx.fillText('NEW RUN [SPACE]', titleStart.x + titleStart.w * 0.5, titleStart.y + 28);
-
-        ctx.fillStyle = hoverCont ? '#9ef0a4' : '#7ae582';
-        this._roundRect(ctx, titleContinue.x, titleContinue.y, titleContinue.w, titleContinue.h, 8);
-        ctx.fill();
-        ctx.fillStyle = '#12161e';
-        ctx.fillText(`CONTINUE LVL ${prog.highestLevel} [L]`, titleContinue.x + titleContinue.w * 0.5, titleContinue.y + 28);
-      } else {
-        ctx.fillStyle = '#c5944c';
-        this._roundRect(ctx, W / 2 - 175, cy + 284, 350, 46, 8);
-        ctx.fill();
-
-        ctx.fillStyle = '#12161e';
-        ctx.font = 'bold 16px Consolas, monospace';
-        ctx.fillText('CLICK OR PRESS SPACE TO IGNITE', W / 2, cy + 313);
       }
+
+      const panel = this.sim.menuPanel || 'MAIN';
+      const prog = this.sim.progress || { bestScore: 0, highestLevel: 1, totalClears: 0, bestAccuracyPct: 0 };
+
+      if (panel === 'MAIN') {
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#ffd166';
+        ctx.font = 'bold 34px Consolas, monospace';
+        ctx.fillText('CRUCIBLE MANOMETER', W / 2, cy + 56);
+
+        ctx.fillStyle = '#9aa5b4';
+        ctx.font = 'bold 13px Consolas, monospace';
+        ctx.fillText('HIGH-PRESSURE ALCHEMICAL SMELTING & TANK NETWORK SIMULATOR', W / 2, cy + 82);
+
+        // Saved Progress strip
+        ctx.fillStyle = 'rgba(13, 18, 26, 0.9)';
+        this._roundRect(ctx, cx + 60, cy + 98, cw - 120, 30, 6);
+        ctx.fill();
+        ctx.strokeStyle = '#334055';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        ctx.fillStyle = '#8ecae6';
+        ctx.font = 'bold 12px Consolas, monospace';
+        ctx.fillText(
+          `BEST ${prog.bestScore}   ·   HIGHEST LVL ${prog.highestLevel}   ·   CLEARS ${prog.totalClears}   ·   TOP ACC ${prog.bestAccuracyPct || 0}%`,
+          W / 2,
+          cy + 117
+        );
+
+        const focus = this.sim.menuFocusIndex || 0;
+        const canContinue = prog.highestLevel > 1;
+        if (canContinue) {
+          this._drawMenuButton(ctx, 'playSplit', CONFIG.MENU.playSplit, 'PLAY (NEW RUN)', {
+            primary: true,
+            focused: focus === 0,
+          });
+          this._drawMenuButton(ctx, 'continueBtn', CONFIG.MENU.continueBtn, `CONTINUE LVL ${prog.highestLevel} [L]`, {
+            primary: false,
+            accent: '#7ae582',
+          });
+        } else {
+          this._drawMenuButton(ctx, 'playFull', CONFIG.MENU.playFull, '▶  PLAY CRUCIBLE MANOMETER', {
+            primary: true,
+            focused: focus === 0,
+          });
+        }
+
+        this._drawMenuButton(ctx, 'instructionsBtn', CONFIG.MENU.instructionsBtn, 'INSTRUCTIONS & CONTROLS', {
+          focused: focus === 1,
+          accent: '#4cc9f0',
+        });
+        this._drawMenuButton(ctx, 'soundBtn', CONFIG.MENU.soundBtn, `SOUND SETTINGS (${this.sound.muted ? 'MUTED' : `${Math.round(this.sound.masterVolume * 100)}%`})`, {
+          focused: focus === 2,
+          accent: '#ffd166',
+        });
+        this._drawMenuButton(ctx, 'creditsBtn', CONFIG.MENU.creditsBtn, 'CREDITS', {
+          focused: focus === 3,
+          accent: '#e6c27a',
+        });
+
+        ctx.fillStyle = '#8e9bae';
+        ctx.font = '12px Consolas, monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText('[↑/↓ or W/S] Select   ·   [SPACE / ENTER] Activate   ·   [M] Toggle Mute', W / 2, cy + 426);
+      } else if (panel === 'INSTRUCTIONS') {
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#4cc9f0';
+        ctx.font = 'bold 24px Consolas, monospace';
+        ctx.fillText('OPERATIONS MANUAL', W / 2, cy + 48);
+
+        ctx.fillStyle = '#9aa5b4';
+        ctx.font = '12px Consolas, monospace';
+        ctx.fillText('EQUALIZE ALL CONNECTED TANKS & HOLD MANOMETER IN TARGET BAND TO SMELT', W / 2, cy + 72);
+
+        const colLeft = cx + 38;
+        const colRight = cx + 362;
+        const controlsList = [
+          ['[WASD / ARROWS]', 'Move maintenance worker'],
+          ['[Q] / [SPACE]', 'Stoke Bellows (+) / Relief Vent (-)'],
+          ['[1] [2] [3] [4]', 'Toggle V1-V4 tank transfer valves'],
+          ['[Z] / [X] / [V]', 'Slag Trim balance (- / + / Zero)'],
+          ['[T] / [G]', 'Cycle Aux node tap / Siphon bridge'],
+          ['[F] / [E] / Click', 'Seal pipe leaks & break slag crusts'],
+          ['[P] / [M]', 'Pause rig / Toggle master audio'],
+        ];
+        ctx.textAlign = 'left';
+        ctx.font = 'bold 12px Consolas, monospace';
+        ctx.fillStyle = '#ffd166';
+        ctx.fillText('CONTROLS', colLeft, cy + 106);
+        controlsList.forEach(([keyLabel, desc], idx) => {
+          const yy = cy + 132 + idx * 32;
+          ctx.fillStyle = '#8ecae6';
+          ctx.font = 'bold 12px Consolas, monospace';
+          ctx.fillText(keyLabel, colLeft, yy);
+          ctx.fillStyle = '#dde5ed';
+          ctx.font = '12px Consolas, monospace';
+          ctx.fillText(desc, colLeft + 128, yy);
+        });
+
+        const rulesList = [
+          '1. Link tanks via V1–V4 & use [Z/X] Trim',
+          '   plus [G] Siphon to equalize spread.',
+          '2. Every 3rd Manometer activation reverses',
+          '   all conveyor belts & shuttle carts.',
+          '3. Cooled slag channels harden into crusts',
+          '   after countdown — break with [F]/Click.',
+          '4. Beat Par Time & stay in Core (×2) for',
+          '   Grade S bonuses (saved locally).',
+        ];
+        ctx.fillStyle = '#ffd166';
+        ctx.font = 'bold 12px Consolas, monospace';
+        ctx.fillText('FOUNDRY SYSTEMS', colRight, cy + 106);
+        rulesList.forEach((line, idx) => {
+          ctx.fillStyle = idx % 2 === 0 ? '#e5dcc8' : '#a9b7c9';
+          ctx.font = '12px Consolas, monospace';
+          ctx.fillText(line, colRight, cy + 132 + idx * 27);
+        });
+
+        this._drawMenuButton(ctx, 'backBtn', CONFIG.MENU.backBtn, '← BACK TO MENU [ESC]', {
+          accent: '#ffd166',
+          focused: true,
+        });
+      } else if (panel === 'SOUND') {
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#ffd166';
+        ctx.font = 'bold 24px Consolas, monospace';
+        ctx.fillText('SOUND SETTINGS', W / 2, cy + 48);
+
+        ctx.fillStyle = '#9aa5b4';
+        ctx.font = '12px Consolas, monospace';
+        ctx.fillText('PROCEDURAL WEB AUDIO MIXER · SETTINGS AUTO-SAVED TO LOCALSTORAGE', W / 2, cy + 72);
+
+        this._drawMenuButton(
+          ctx,
+          'muteToggle',
+          CONFIG.MENU.muteToggle,
+          this.sound.muted ? '🔇 AUDIO OUTPUT: MUTED  (CLICK OR [M] TO ENABLE)' : '🔊 AUDIO OUTPUT: ENABLED  (CLICK OR [M] TO MUTE)',
+          { accent: this.sound.muted ? '#ff4d6d' : '#7ae582' }
+        );
+
+        this._drawVolumeRow(
+          ctx,
+          'master',
+          'MASTER VOLUME',
+          this.sound.masterVolume,
+          CONFIG.MENU.masterDec,
+          CONFIG.MENU.masterBar,
+          CONFIG.MENU.masterInc,
+          this.sound.muted
+        );
+        this._drawVolumeRow(
+          ctx,
+          'amb',
+          'AMBIENCE, FURNACE & CONVEYORS',
+          this.sound.ambienceVolume,
+          CONFIG.MENU.ambDec,
+          CONFIG.MENU.ambBar,
+          CONFIG.MENU.ambInc,
+          this.sound.muted
+        );
+        this._drawVolumeRow(
+          ctx,
+          'sfx',
+          'SFX, MANOMETER & PRESSURE ALARMS',
+          this.sound.sfxVolume,
+          CONFIG.MENU.sfxDec,
+          CONFIG.MENU.sfxBar,
+          CONFIG.MENU.sfxInc,
+          this.sound.muted
+        );
+
+        this._drawMenuButton(ctx, 'testSound', CONFIG.MENU.testSound, '♪ TEST AUDIO CHIME', {
+          accent: '#4cc9f0',
+        });
+        this._drawMenuButton(ctx, 'backBtn', CONFIG.MENU.backBtn, '← BACK TO MENU [ESC]', {
+          accent: '#ffd166',
+        });
+      } else if (panel === 'CREDITS') {
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#e6c27a';
+        ctx.font = 'bold 24px Consolas, monospace';
+        ctx.fillText('CREDITS & ARCHITECTURE', W / 2, cy + 48);
+
+        ctx.fillStyle = '#ffd166';
+        ctx.font = 'bold 16px Consolas, monospace';
+        ctx.fillText('CRUCIBLE MANOMETER', W / 2, cy + 92);
+
+        const creditLines = [
+          ['CONCEPT & SIMULATION', 'High-Pressure Alchemical Smelting & Coupled 4-Tank Physics'],
+          ['GRAPHICS ENGINE', 'Zero-Dependency HTML5 Canvas 2D + DPR-Aware Scaling'],
+          ['AUDIO SYNTHESIS', 'Web Audio API Procedural Furnace, Steam, Belt & Alarm Synth'],
+          ['TELEMETRY & STORAGE', 'External DOM HUD Sync + LocalStorage Score & Progress Save'],
+          ['MECHANICS SUITE', 'U-Tube & Aux Bridge, 3rd-Act Belt Reversals, Cooling Slag Crusts'],
+        ];
+        creditLines.forEach(([role, detail], idx) => {
+          const yy = cy + 138 + idx * 46;
+          ctx.fillStyle = '#8ecae6';
+          ctx.font = 'bold 12px Consolas, monospace';
+          ctx.fillText(role, W / 2, yy);
+          ctx.fillStyle = '#dde5ed';
+          ctx.font = '13px Consolas, monospace';
+          ctx.fillText(detail, W / 2, yy + 18);
+        });
+
+        this._drawMenuButton(ctx, 'backBtn', CONFIG.MENU.backBtn, '← BACK TO MENU [ESC]', {
+          accent: '#ffd166',
+          focused: true,
+        });
+      }
+
+      ctx.restore();
     }
 
     _drawPauseOverlay(ctx, W, H) {
@@ -5916,7 +6387,7 @@
       ctx.fillRect(0, 0, W, H);
 
       ctx.fillStyle = '#151922';
-      this._roundRect(ctx, W / 2 - 220, H / 2 - 96, 440, 192, 12);
+      this._roundRect(ctx, W / 2 - 220, H / 2 - 114, 440, 232, 12);
       ctx.fill();
       ctx.strokeStyle = '#c5944c';
       ctx.lineWidth = 2.5;
@@ -5925,15 +6396,19 @@
       ctx.textAlign = 'center';
       ctx.fillStyle = '#ffd166';
       ctx.font = 'bold 28px Consolas, monospace';
-      ctx.fillText('RIG PAUSED', W / 2, H / 2 - 28);
+      ctx.fillText('RIG PAUSED', W / 2, H / 2 - 58);
 
       ctx.fillStyle = '#cdd6e0';
       ctx.font = '14px Consolas, monospace';
-      ctx.fillText('Press [P] or Click to Resume', W / 2, H / 2 + 14);
+      ctx.fillText('Press [P] or Click Backdrop to Resume', W / 2, H / 2 - 18);
       ctx.fillStyle = '#8ecae6';
-      ctx.fillText('Press [R] to Restart Current Level', W / 2, H / 2 + 44);
+      ctx.fillText('Press [R] to Restart Current Level', W / 2, H / 2 + 12);
       ctx.fillStyle = '#9aa5b4';
-      ctx.fillText('Press [N] to Start New Run (Lvl 1)', W / 2, H / 2 + 72);
+      ctx.fillText('Press [N] to Start New Run (Lvl 1)', W / 2, H / 2 + 40);
+
+      this._drawMenuButton(ctx, 'pauseMenuBtn', CONFIG.MENU.pauseMenuBtn, 'RETURN TO MAIN MENU [B]', {
+        accent: '#ffd166',
+      });
     }
 
     _drawBlowoutWarningOverlay(ctx, W, H) {
@@ -6383,17 +6858,135 @@
       }
 
       if (this.sim.state === 'TITLE') {
+        const panel = this.sim.menuPanel || 'MAIN';
         const canContinue = this.sim.progress && this.sim.progress.highestLevel > 1;
-        if (
-          canContinue &&
-          (this.input.consumeKeyPress('KeyL') ||
-            (clicked && MathUtils.pointInRect(px, py, CONFIG.CONTROLS.titleContinue)))
-        ) {
-          this.sim.startAtLevel(this.sim.progress.highestLevel);
+        const M = CONFIG.MENU;
+
+        if (panel === 'MAIN') {
+          if (this.input.consumeKeyPress('ArrowDown') || this.input.consumeKeyPress('KeyS')) {
+            this.sim.menuFocusIndex = ((this.sim.menuFocusIndex || 0) + 1) % 4;
+            this.sound.playMenuClick();
+            return;
+          }
+          if (this.input.consumeKeyPress('ArrowUp') || this.input.consumeKeyPress('KeyW')) {
+            this.sim.menuFocusIndex = ((this.sim.menuFocusIndex || 0) + 3) % 4;
+            this.sound.playMenuClick();
+            return;
+          }
+          if (
+            canContinue &&
+            (this.input.consumeKeyPress('KeyL') ||
+              (clicked && MathUtils.pointInRect(px, py, M.continueBtn)))
+          ) {
+            this.sim.startAtLevel(this.sim.progress.highestLevel);
+            return;
+          }
+
+          if (clicked) {
+            const playRect = canContinue ? M.playSplit : M.playFull;
+            if (MathUtils.pointInRect(px, py, playRect)) {
+              this.sim.startGame();
+            } else if (MathUtils.pointInRect(px, py, M.instructionsBtn)) {
+              this.sim.menuFocusIndex = 1;
+              this.sim.setMenuPanel('INSTRUCTIONS');
+            } else if (MathUtils.pointInRect(px, py, M.soundBtn)) {
+              this.sim.menuFocusIndex = 2;
+              this.sim.setMenuPanel('SOUND');
+            } else if (MathUtils.pointInRect(px, py, M.creditsBtn)) {
+              this.sim.menuFocusIndex = 3;
+              this.sim.setMenuPanel('CREDITS');
+            }
+            return;
+          }
+
+          if (this.input.consumeKeyPress('Space') || this.input.consumeKeyPress('Enter')) {
+            const idx = this.sim.menuFocusIndex || 0;
+            if (idx === 0) this.sim.startGame();
+            else if (idx === 1) this.sim.setMenuPanel('INSTRUCTIONS');
+            else if (idx === 2) this.sim.setMenuPanel('SOUND');
+            else if (idx === 3) this.sim.setMenuPanel('CREDITS');
+          }
           return;
         }
-        if (clicked || this.input.consumeKeyPress('Space') || this.input.consumeKeyPress('Enter')) {
-          this.sim.startGame();
+
+        // Sub-panels: INSTRUCTIONS, SOUND, CREDITS
+        if (
+          this.input.consumeKeyPress('Escape') ||
+          this.input.consumeKeyPress('Backspace') ||
+          (clicked && MathUtils.pointInRect(px, py, M.backBtn))
+        ) {
+          this.sim.setMenuPanel('MAIN');
+          return;
+        }
+
+        if (panel === 'SOUND') {
+          if (clicked && MathUtils.pointInRect(px, py, M.muteToggle)) {
+            this.sound.unlock();
+            this.sound.toggleMute();
+            this.sound.playMenuClick();
+            this.hud.sync(this.sim);
+            return;
+          }
+          if (clicked && MathUtils.pointInRect(px, py, M.testSound)) {
+            this.sound.unlock();
+            this.sound.playTestChime();
+            return;
+          }
+          if (clicked && MathUtils.pointInRect(px, py, M.masterDec)) {
+            this.sound.setMasterVolume(this.sound.masterVolume - 0.1);
+            this.sound.playMenuClick();
+            this.hud.sync(this.sim);
+            return;
+          }
+          if (clicked && MathUtils.pointInRect(px, py, M.masterInc)) {
+            this.sound.setMasterVolume(this.sound.masterVolume + 0.1);
+            this.sound.playMenuClick();
+            this.hud.sync(this.sim);
+            return;
+          }
+          if (clicked && MathUtils.pointInRect(px, py, M.ambDec)) {
+            this.sound.setAmbienceVolume(this.sound.ambienceVolume - 0.1);
+            this.sound.playMenuClick();
+            return;
+          }
+          if (clicked && MathUtils.pointInRect(px, py, M.ambInc)) {
+            this.sound.setAmbienceVolume(this.sound.ambienceVolume + 0.1);
+            this.sound.playMenuClick();
+            return;
+          }
+          if (clicked && MathUtils.pointInRect(px, py, M.sfxDec)) {
+            this.sound.setSfxVolume(this.sound.sfxVolume - 0.1);
+            this.sound.playMenuClick();
+            return;
+          }
+          if (clicked && MathUtils.pointInRect(px, py, M.sfxInc)) {
+            this.sound.setSfxVolume(this.sound.sfxVolume + 0.1);
+            this.sound.playMenuClick();
+            return;
+          }
+          if (this.input.pointer.down || clicked) {
+            if (MathUtils.pointInRect(px, py, M.masterBar)) {
+              this.sound.setMasterVolume((px - M.masterBar.x) / M.masterBar.w);
+              if (clicked) this.sound.playMenuClick();
+              this.hud.sync(this.sim);
+              return;
+            }
+            if (MathUtils.pointInRect(px, py, M.ambBar)) {
+              this.sound.setAmbienceVolume((px - M.ambBar.x) / M.ambBar.w);
+              if (clicked) this.sound.playMenuClick();
+              return;
+            }
+            if (MathUtils.pointInRect(px, py, M.sfxBar)) {
+              this.sound.setSfxVolume((px - M.sfxBar.x) / M.sfxBar.w);
+              if (clicked) this.sound.playMenuClick();
+              return;
+            }
+          }
+          return;
+        }
+
+        if (this.input.consumeKeyPress('Space') || this.input.consumeKeyPress('Enter')) {
+          this.sim.setMenuPanel('MAIN');
         }
         return;
       }
@@ -6445,6 +7038,11 @@
           this.sim.restartLevel();
         } else if (this.input.consumeKeyPress('KeyN')) {
           this.sim.startGame();
+        } else if (
+          this.input.consumeKeyPress('KeyB') ||
+          (clicked && MathUtils.pointInRect(px, py, CONFIG.MENU.pauseMenuBtn))
+        ) {
+          this.sim.returnToMenu();
         } else if (clicked) {
           this.sim.togglePause();
         }
