@@ -92,16 +92,16 @@
         surgeStrength: 29,
       },
       {
-        name: 'SOLARIS GOLD',
+        name: 'FINAL CORE · SOLARIS GOLD',
         moltenColor: '#ffbe2e',
         moltenCore: '#ffffff',
         targetMin: 30,
         targetMax: 90,
-        bandWidth: 15,
-        driftSpeed: 1.08,
-        smeltRate: 8.8,
-        reagentInterval: 4.8,
-        surgeStrength: 33,
+        bandWidth: 14,
+        driftSpeed: 1.05,
+        smeltRate: 8.6,
+        reagentInterval: 4.6,
+        surgeStrength: 32,
       },
     ],
 
@@ -156,6 +156,7 @@
 
     EQ_TOLERANCE_KPA: 8.0,
     STARTER_EQ_TOLERANCE_KPA: 10.0,
+    FINAL_EQ_TOLERANCE_KPA: 6.0,
 
     // Per-level unbalanced starting tank pressures (kPa)
     LEVEL_TANKS: [
@@ -163,7 +164,7 @@
       { blastTank: 88, condenserN2: 34, condenserHg: 84, reserveTank: 34 },
       { blastTank: 28, condenserN2: 86, condenserHg: 32, reserveTank: 82 },
       { blastTank: 90, condenserN2: 26, condenserHg: 82, reserveTank: 28 },
-      { blastTank: 22, condenserN2: 86, condenserHg: 26, reserveTank: 82 },
+      { blastTank: 20, condenserN2: 90, condenserHg: 24, reserveTank: 84 },
     ],
 
     // Playable industrial maintenance worker tuning & foundry floor boundaries
@@ -1602,6 +1603,7 @@
       this.statusColor = '#7ae582';
       this.failureReason = '';
       this.blowoutTank = null;
+      this.endlessUnlocked = false;
       this.tutorialStep = 1;
       this.tutorialMoveDist = 0;
       this.conveyorDirection = 1;
@@ -1738,6 +1740,12 @@
       return hadTrim;
     }
 
+    get currentEqTolerance() {
+      if (this.batchIndex === 0) return CONFIG.STARTER_EQ_TOLERANCE_KPA;
+      if (this.batchIndex >= 4) return CONFIG.FINAL_EQ_TOLERANCE_KPA;
+      return CONFIG.EQ_TOLERANCE_KPA;
+    }
+
     get currentBatch() {
       const idx = Math.min(this.batchIndex, CONFIG.BATCHES.length - 1);
       const base = CONFIG.BATCHES[idx];
@@ -1764,6 +1772,22 @@
       this.resetState('PLAYING');
       this.sound.playClang();
       this.particles.spawnText(300, 310, 'FURNACE IGNITED', '#ffd166');
+    }
+
+    continueEndless() {
+      this.endlessUnlocked = true;
+      this.batchIndex = Math.max(5, this.batchIndex);
+      this.smeltProgress = 0;
+      this.integrity = Math.min(100, Math.max(40, this.integrity + 25));
+      this.tankNetwork.initForLevel(this.batchIndex);
+      this.shuttleCartCollider.active = true;
+      this.reagentTimer = 5.0;
+      this.leakSpawnCooldown = 7.5;
+      this.batchBannerText = 'ENDLESS OVERDRIVE · SOLARIS +1';
+      this.batchBannerTimer = 2.4;
+      this.state = 'PLAYING';
+      this.updateState(0);
+      this.sound.playClang();
     }
 
     togglePause() {
@@ -1891,8 +1915,9 @@
       this._lastTrimDir = trimDir;
 
       // 1B. Conveyor Motion, Dynamic Cart Colliders & Directional Belt Carry Interactions
-      const upperSpeed = 36 + Math.min(20, this.batchesCompleted * 3);
-      const lowerSpeed = this.batchBannerTimer > 0 ? 54 : 28;
+      const finalSpeedMult = this.batchIndex >= 4 ? 1.22 : 1.0;
+      const upperSpeed = (36 + Math.min(20, this.batchesCompleted * 3)) * finalSpeedMult;
+      const lowerSpeed = (this.batchBannerTimer > 0 ? 54 : 28) * finalSpeedMult;
       this.upperConveyorOffset += this.conveyorDirection * upperSpeed * dt;
       this.lowerConveyorOffset += this.conveyorDirection * lowerSpeed * dt;
       this.conveyorReversalFlash = Math.max(0, this.conveyorReversalFlash - dt);
@@ -2053,7 +2078,7 @@
 
       // 4B. Active Cooling Molten-Slag Channels -> Solid Crust Obstacles
       this.slagSpawnCooldown -= dt;
-      const maxActiveSlag = this.batchIndex === 0 ? 1 : 2;
+      const maxActiveSlag = this.batchIndex === 0 ? 1 : this.batchIndex >= 4 ? 3 : 2;
       const activeSlagCount = this.slagChannels.filter((c) => c.phase !== 'DORMANT').length;
       if (this.slagSpawnCooldown <= 0 && activeSlagCount < maxActiveSlag) {
         let chosen = null;
@@ -2067,12 +2092,16 @@
         }
         if (chosen) {
           chosen.phase = 'COOLING';
-          chosen.maxCountdown = this.batchIndex === 0 ? 10.5 : Math.max(7.5, 9.5 - this.batchIndex * 0.4);
+          chosen.maxCountdown = this.batchIndex === 0
+            ? 10.5
+            : this.batchIndex >= 4
+              ? 7.2
+              : Math.max(7.5, 9.5 - this.batchIndex * 0.4);
           chosen.countdown = chosen.maxCountdown;
           chosen.crustTimer = 0;
           chosen.tempC = Math.max(980, this.temperature + 300);
           chosen.collider.active = false;
-          this.slagSpawnCooldown = this.batchIndex === 0 ? 6.5 : 4.2;
+          this.slagSpawnCooldown = this.batchIndex === 0 ? 6.5 : this.batchIndex >= 4 ? 3.2 : 4.2;
           this.particles.spawnText(
             chosen.x + chosen.w * 0.5,
             chosen.y - 12,
@@ -2217,7 +2246,7 @@
         this.inZone
       );
 
-      const eqTolerance = isStarter ? CONFIG.STARTER_EQ_TOLERANCE_KPA : CONFIG.EQ_TOLERANCE_KPA;
+      const eqTolerance = this.currentEqTolerance;
       const tanksEqualized = this.tankNetwork.tankSpread <= eqTolerance;
       const allTanksSafe = this.tankNetwork.allSafe;
       const anyTankCritical = this.tankNetwork.activeTankKeys.some(
@@ -2348,8 +2377,26 @@
       );
       this.sound.tickAlarm(dt, overpressure || this.integrity < 25 || risk > 0.1);
 
-      // 8. Batch Completion
+      // 8. Batch Completion & Final Level Victory Trigger
       if (this.smeltProgress >= 100) {
+        if (this.batchesCompleted === 4 && !this.endlessUnlocked) {
+          this.smeltProgress = 0;
+          this.batchesCompleted = 5;
+          this.batchIndex = 5;
+          this.score += 1500;
+          if (this.score > this.bestScore) {
+            this.bestScore = Math.floor(this.score);
+          }
+          this._saveBestScore();
+          this.sound.setContinuous(0, 0);
+          this.sound.playBatchComplete();
+          this.particles.spawnSpark(300, 360, '#ffd166', 32);
+          this.particles.spawnText(300, 295, 'FINAL CORE MASTERED +1500!', '#ffd166');
+          this.state = 'VICTORY';
+          this.updateState(dt);
+          return;
+        }
+
         this.smeltProgress = 0;
         this.batchesCompleted += 1;
         this.batchIndex += 1;
@@ -2360,16 +2407,18 @@
           ? `STARTER COMPLETE! +${bonus} · ALL 4 TANKS ONLINE`
           : this.batchIndex === 2
             ? `LEVEL 3 ONLINE! +${bonus} · MULTI-BELT NODE BAY`
-            : `BATCH ${String(this.batchesCompleted).padStart(2, '0')} POURED  +${bonus}`;
-        this.batchBannerTimer = 2.4;
+            : this.batchIndex === 4
+              ? `FINAL LEVEL · SOLARIS CORE! (SPREAD <= 6 kPa)`
+              : `BATCH ${String(this.batchesCompleted).padStart(2, '0')} POURED  +${bonus}`;
+        this.batchBannerTimer = 2.6;
         this.sound.playBatchComplete();
         this.particles.spawnSpark(300, 360, '#ffd166', 24);
         this.particles.spawnText(300, 295, `EQUALIZED! +${bonus}`, '#ffd166');
         this.gameState.coolingTimers.slagQuench = 2.0;
         this.tankNetwork.initForLevel(this.batchIndex);
         this.shuttleCartCollider.active = this.batchIndex >= 2;
-        if (this.batchIndex === 1 || this.batchIndex === 2) {
-          // Give player clean breathing time to read Level 2 interlocks or Level 3 conveyor layout
+        if (this.batchIndex === 1 || this.batchIndex === 2 || this.batchIndex === 4) {
+          // Give player clean breathing time to read Level 2, Level 3, or Final Level state
           this.reagentTimer = 5.5;
           this.leakSpawnCooldown = 8.5;
         }
@@ -2471,6 +2520,12 @@
         this.sim.tankNetwork.maxBlowoutRisk === 0
       ) {
         this._drawLevel3GuideBanner(ctx, W);
+      } else if (
+        this.sim.batchIndex >= 4 &&
+        this.sim.state === 'PLAYING' &&
+        this.sim.tankNetwork.maxBlowoutRisk === 0
+      ) {
+        this._drawFinalLevelGuideBanner(ctx, W);
       }
 
       if (this.sim.tankNetwork.maxBlowoutRisk > 0 && this.sim.state === 'PLAYING') {
@@ -2483,6 +2538,8 @@
         this._drawPauseOverlay(ctx, W, H);
       } else if (this.sim.state === 'GAME_OVER') {
         this._drawGameOverOverlay(ctx, W, H);
+      } else if (this.sim.state === 'VICTORY') {
+        this._drawVictoryOverlay(ctx, W, H);
       }
 
       ctx.restore();
@@ -4271,7 +4328,7 @@
 
       // Equalization Lock Status Panel (below ZERO button: x=1122..1226, y=552..600)
       const spread = this.sim.tankNetwork.tankSpread;
-      const eqOk = spread <= CONFIG.EQ_TOLERANCE_KPA;
+      const eqOk = spread <= this.sim.currentEqTolerance;
       const safeOk = this.sim.tankNetwork.allSafe;
       const bandOk = this.sim.inZone && pState === 'SAFE';
 
@@ -4431,7 +4488,7 @@
       // Node pair ΔP readout below mini U-bend
       const dP = starter ? 0 : tn.auxDeltaP;
       const dSign = dP >= 0 ? '+' : '';
-      const balancedPair = Math.abs(dP) <= CONFIG.EQ_TOLERANCE_KPA;
+      const balancedPair = Math.abs(dP) <= this.sim.currentEqTolerance;
       ctx.fillStyle = '#090c11';
       this._roundRect(ctx, 1050, 416, 58, 30, 4);
       ctx.fill();
@@ -5170,6 +5227,31 @@
       ctx.restore();
     }
 
+    _drawGuideCard(ctx, title, detail, accent) {
+      const gx = 366;
+      const gy = 82;
+      const gw = 382;
+      const gh = 44;
+
+      ctx.save();
+      ctx.fillStyle = 'rgba(13, 18, 26, 0.92)';
+      this._roundRect(ctx, gx, gy, gw, gh, 7);
+      ctx.fill();
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+
+      ctx.textAlign = 'center';
+      ctx.fillStyle = accent;
+      ctx.font = 'bold 11px Consolas, monospace';
+      ctx.fillText(title, gx + gw * 0.5, gy + 16);
+
+      ctx.fillStyle = '#e5dcc8';
+      ctx.font = '11px Consolas, monospace';
+      ctx.fillText(detail, gx + gw * 0.5, gy + 34);
+      ctx.restore();
+    }
+
     _drawStarterGuideBanner(ctx, _W) {
       const step = this.sim.tutorialStep || 1;
       const guides = {
@@ -5191,29 +5273,7 @@
         },
       };
       const info = guides[step] || guides[4];
-
-      const gx = 366;
-      const gy = 82;
-      const gw = 382;
-      const gh = 44;
-
-      ctx.save();
-      ctx.fillStyle = 'rgba(13, 18, 26, 0.92)';
-      this._roundRect(ctx, gx, gy, gw, gh, 7);
-      ctx.fill();
-      ctx.strokeStyle = step >= 4 ? '#7ae582' : '#4cc9f0';
-      ctx.lineWidth = 1.6;
-      ctx.stroke();
-
-      ctx.textAlign = 'center';
-      ctx.fillStyle = step >= 4 ? '#7ae582' : '#4cc9f0';
-      ctx.font = 'bold 11px Consolas, monospace';
-      ctx.fillText(info.title, gx + gw * 0.5, gy + 16);
-
-      ctx.fillStyle = '#e5dcc8';
-      ctx.font = '11px Consolas, monospace';
-      ctx.fillText(info.detail, gx + gw * 0.5, gy + 34);
-      ctx.restore();
+      this._drawGuideCard(ctx, info.title, info.detail, step >= 4 ? '#7ae582' : '#4cc9f0');
     }
 
     _drawLevel2GuideBanner(ctx, _W) {
@@ -5242,28 +5302,7 @@
         accent = '#4cc9f0';
       }
 
-      const gx = 366;
-      const gy = 82;
-      const gw = 382;
-      const gh = 44;
-
-      ctx.save();
-      ctx.fillStyle = 'rgba(13, 18, 26, 0.92)';
-      this._roundRect(ctx, gx, gy, gw, gh, 7);
-      ctx.fill();
-      ctx.strokeStyle = accent;
-      ctx.lineWidth = 1.6;
-      ctx.stroke();
-
-      ctx.textAlign = 'center';
-      ctx.fillStyle = accent;
-      ctx.font = 'bold 11px Consolas, monospace';
-      ctx.fillText(title, gx + gw * 0.5, gy + 16);
-
-      ctx.fillStyle = '#e5dcc8';
-      ctx.font = '11px Consolas, monospace';
-      ctx.fillText(detail, gx + gw * 0.5, gy + 34);
-      ctx.restore();
+      this._drawGuideCard(ctx, title, detail, accent);
     }
 
     _drawLevel3GuideBanner(ctx, _W) {
@@ -5288,28 +5327,31 @@
         accent = '#4cc9f0';
       }
 
-      const gx = 366;
-      const gy = 82;
-      const gw = 382;
-      const gh = 44;
+      this._drawGuideCard(ctx, title, detail, accent);
+    }
 
-      ctx.save();
-      ctx.fillStyle = 'rgba(13, 18, 26, 0.92)';
-      this._roundRect(ctx, gx, gy, gw, gh, 7);
-      ctx.fill();
-      ctx.strokeStyle = accent;
-      ctx.lineWidth = 1.6;
-      ctx.stroke();
+    _drawFinalLevelGuideBanner(ctx, _W) {
+      const tn = this.sim.tankNetwork;
+      const gs = this.sim.gameState;
+      const rem = 3 - (gs.activationCount.manometer % 3);
+      const crusts = gs.coolingTimers.activeCrustCount;
+      const tol = this.sim.currentEqTolerance;
 
-      ctx.textAlign = 'center';
-      ctx.fillStyle = accent;
-      ctx.font = 'bold 11px Consolas, monospace';
-      ctx.fillText(title, gx + gw * 0.5, gy + 16);
+      let title = `FINAL CORE · SPREAD ${tn.tankSpread.toFixed(1)} / ${tol.toFixed(1)} kPa`;
+      let detail = `Rev ${rem}/3 | Crusts ${crusts} · [4] V4 + [2] V2 & [G] Siphon`;
+      let accent = '#ff7b29';
 
-      ctx.fillStyle = '#e5dcc8';
-      ctx.font = '11px Consolas, monospace';
-      ctx.fillText(detail, gx + gw * 0.5, gy + 34);
-      ctx.restore();
+      if (tn.allSafe && tn.tankSpread <= tol) {
+        title = `SOLARIS CORE READY · REV ${rem}/3 · CRUSTS ${crusts}`;
+        detail = 'Hold GOLDEN/GREEN BAND [Q]/[SPC] & dodge belts!';
+        accent = '#7ae582';
+      } else if (tn.tanks.reserveTank.pressure >= 78 || tn.tanks.condenserN2.pressure >= 86) {
+        title = 'FINAL WARNING · HIGH N2/RES PRESSURE!';
+        detail = 'Open [4] R↔B & [2] N2↔HG with [G] Siphon or [SPC] Vent';
+        accent = '#ffb703';
+      }
+
+      this._drawGuideCard(ctx, title, detail, accent);
     }
 
     _drawTitleOverlay(ctx, W, H) {
@@ -5477,6 +5519,70 @@
       ctx.font = 'bold 14px Consolas, monospace';
       ctx.fillText('NEW RUN [R]', newRun.x + newRun.w * 0.5, newRun.y + 28);
     }
+
+    _drawVictoryOverlay(ctx, W, H) {
+      ctx.fillStyle = 'rgba(8, 12, 16, 0.82)';
+      ctx.fillRect(0, 0, W, H);
+
+      const cw = 590;
+      const ch = 342;
+      const cx = (W - cw) / 2;
+      const cy = (H - ch) / 2;
+
+      ctx.fillStyle = '#141922';
+      this._roundRect(ctx, cx, cy, cw, ch, 14);
+      ctx.fill();
+      ctx.strokeStyle = '#ffd166';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+
+      const gs = this.sim.gameState;
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#ffd166';
+      ctx.font = 'bold 28px Consolas, monospace';
+      ctx.fillText('SOLARIS CORE POURED!', W / 2, cy + 54);
+
+      ctx.fillStyle = '#7ae582';
+      ctx.font = 'bold 14px Consolas, monospace';
+      ctx.fillText('FINAL LEVEL COMPLETE · ALL FOUNDRY SYSTEMS MASTERED', W / 2, cy + 84);
+
+      ctx.fillStyle = '#e6c27a';
+      ctx.font = '15px Consolas, monospace';
+      ctx.fillText(
+        `FINAL SCORE: ${Math.floor(this.sim.score)}   ·   BEST SCORE: ${Math.floor(this.sim.bestScore)}`,
+        W / 2,
+        cy + 128
+      );
+      ctx.fillText(
+        `MANO ACTIVATIONS: ${gs.activationCount.manometer}   ·   BELT REVERSALS: ${gs.activationCount.conveyorReversals}`,
+        W / 2,
+        cy + 158
+      );
+      ctx.fillStyle = '#a7b4c4';
+      ctx.font = '13px Consolas, monospace';
+      ctx.fillText(`PEAK CRUCIBLE PRESSURE: ${this.sim.peakPressure.toFixed(1)} kPa`, W / 2, cy + 190);
+
+      const { retryLevel, newRun } = CONFIG.CONTROLS;
+      const hoverEndless = MathUtils.pointInRect(this.input.pointer.x, this.input.pointer.y, retryLevel);
+      const hoverNew = MathUtils.pointInRect(this.input.pointer.x, this.input.pointer.y, newRun);
+
+      ctx.fillStyle = hoverEndless ? '#9ef0a4' : '#7ae582';
+      this._roundRect(ctx, retryLevel.x, retryLevel.y, retryLevel.w, retryLevel.h, 8);
+      ctx.fill();
+      ctx.fillStyle = '#11161d';
+      ctx.font = 'bold 14px Consolas, monospace';
+      ctx.fillText('ENDLESS +1 [SPACE]', retryLevel.x + retryLevel.w * 0.5, retryLevel.y + 28);
+
+      ctx.fillStyle = hoverNew ? '#2c3442' : '#1e242e';
+      this._roundRect(ctx, newRun.x, newRun.y, newRun.w, newRun.h, 8);
+      ctx.fill();
+      ctx.strokeStyle = '#ffd166';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.fillStyle = '#ffd166';
+      ctx.font = 'bold 14px Consolas, monospace';
+      ctx.fillText('NEW RUN [R]', newRun.x + newRun.w * 0.5, newRun.y + 28);
+    }
   }
 
   /* ============================================================================
@@ -5567,6 +5673,22 @@
           (clicked && MathUtils.pointInRect(px, py, CONFIG.CONTROLS.retryLevel))
         ) {
           this.sim.restartLevel();
+        }
+        return;
+      }
+
+      if (this.sim.state === 'VICTORY') {
+        if (
+          this.input.consumeKeyPress('KeyR') ||
+          (clicked && MathUtils.pointInRect(px, py, CONFIG.CONTROLS.newRun))
+        ) {
+          this.sim.startGame();
+        } else if (
+          this.input.consumeKeyPress('Space') ||
+          this.input.consumeKeyPress('Enter') ||
+          (clicked && MathUtils.pointInRect(px, py, CONFIG.CONTROLS.retryLevel))
+        ) {
+          this.sim.continueEndless();
         }
         return;
       }
