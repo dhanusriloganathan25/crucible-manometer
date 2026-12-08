@@ -776,6 +776,149 @@
   }
 
   /* ============================================================================
+   * 6B. CENTRALIZED GAME STATE MANAGER
+   * ========================================================================== */
+  const GameStateManager = {
+    initGameState(bestScore = 0) {
+      return {
+        currentLevel: 1,
+        playerPosition: {
+          x: CONFIG.PLAYER.START_X,
+          y: CONFIG.PLAYER.START_Y,
+          vx: 0,
+          vy: 0,
+          facing: -1,
+          state: 'idle',
+        },
+        pressureValues: {
+          current: 46,
+          mercury: 45,
+          dial: 45,
+          targetCenter: 50,
+          bandMin: 39,
+          bandMax: 61,
+          peak: 46,
+          temperature: 680,
+        },
+        tankStates: {
+          blastTank: { level: 0.5, active: false },
+          reserveTank: { coolant: 1.0, active: false },
+          condenserN2: { pressure: 62, stable: true },
+          condenserHg: { pressure: 45, stable: true },
+        },
+        activationCount: {
+          bellows: 0,
+          vent: 0,
+          leakSeals: 0,
+          total: 0,
+        },
+        conveyorDirections: {
+          upperFeed: 1,
+          lowerOutput: 1,
+          upperSpeed: 36,
+          lowerSpeed: 28,
+        },
+        coolingTimers: {
+          ventCooldown: 0,
+          slagQuench: 0,
+          leakSpawn: 8,
+          reagentDrop: 3.2,
+        },
+        score: {
+          current: 0,
+          best: Math.floor(bestScore),
+          multiplier: 1,
+        },
+        gameStatus: 'TITLE',
+        levelProgress: {
+          assay: 0,
+          integrity: 100,
+          batchesCompleted: 0,
+          batchName: CONFIG.BATCHES[0].name,
+          inZone: false,
+          inCore: false,
+        },
+      };
+    },
+
+    resetGameState(stateObj, player, bestScore = 0, nextStatus = 'TITLE') {
+      const fresh = GameStateManager.initGameState(bestScore);
+      fresh.gameStatus = nextStatus;
+      if (player) {
+        fresh.playerPosition.x = player.x;
+        fresh.playerPosition.y = player.y;
+        fresh.playerPosition.vx = player.vx;
+        fresh.playerPosition.vy = player.vy;
+        fresh.playerPosition.facing = player.facing;
+        fresh.playerPosition.state = player.state;
+      }
+      Object.assign(stateObj, fresh);
+      return stateObj;
+    },
+
+    updateGameState(stateObj, sim, dt) {
+      const batch = sim.currentBatch;
+      const halfBand = batch.bandWidth * 0.5;
+
+      stateObj.currentLevel = sim.batchesCompleted + 1;
+      stateObj.gameStatus = sim.state;
+
+      stateObj.playerPosition.x = sim.player.x;
+      stateObj.playerPosition.y = sim.player.y;
+      stateObj.playerPosition.vx = sim.player.vx;
+      stateObj.playerPosition.vy = sim.player.vy;
+      stateObj.playerPosition.facing = sim.player.facing;
+      stateObj.playerPosition.state = sim.player.state;
+
+      stateObj.pressureValues.current = sim.pressure;
+      stateObj.pressureValues.mercury = sim.manometer.mercuryKpa;
+      stateObj.pressureValues.dial = sim.manometer.dialKpa;
+      stateObj.pressureValues.targetCenter = sim.targetCenter;
+      stateObj.pressureValues.bandMin = sim.targetCenter - halfBand;
+      stateObj.pressureValues.bandMax = sim.targetCenter + halfBand;
+      stateObj.pressureValues.peak = sim.peakPressure;
+      stateObj.pressureValues.temperature = sim.temperature;
+
+      stateObj.tankStates.blastTank.level = MathUtils.clamp(0.35 + sim.bellowsPower * 0.65, 0, 1);
+      stateObj.tankStates.blastTank.active = sim.bellowsPower > 0.2;
+      stateObj.tankStates.reserveTank.coolant = MathUtils.clamp(1 - sim.ventOpen * 0.35, 0.25, 1);
+      stateObj.tankStates.reserveTank.active = sim.ventOpen > 0.2;
+      stateObj.tankStates.condenserN2.pressure = MathUtils.clamp(60 + (sim.temperature - 680) * 0.05, 20, 120);
+      stateObj.tankStates.condenserN2.stable = sim.integrity > 30;
+      stateObj.tankStates.condenserHg.pressure = sim.manometer.mercuryKpa;
+      stateObj.tankStates.condenserHg.stable = sim.manometer.mercuryKpa < CONFIG.REDLINE_KPA;
+
+      // Cooling & process timers
+      if (sim.ventOpen > 0.2) {
+        stateObj.coolingTimers.ventCooldown = Math.min(3.0, stateObj.coolingTimers.ventCooldown + dt);
+      } else {
+        stateObj.coolingTimers.ventCooldown = Math.max(0, stateObj.coolingTimers.ventCooldown - dt * 1.2);
+      }
+      stateObj.coolingTimers.slagQuench = Math.max(0, stateObj.coolingTimers.slagQuench - dt);
+      stateObj.coolingTimers.leakSpawn = Math.max(0, sim.leakSpawnCooldown);
+      stateObj.coolingTimers.reagentDrop = Math.max(0, sim.reagentTimer);
+
+      // Conveyor directions & speeds adapt cleanly to current batch / status
+      stateObj.conveyorDirections.upperFeed = sim.state === 'PAUSED' ? 0 : 1;
+      stateObj.conveyorDirections.lowerOutput = sim.state === 'PAUSED' ? 0 : 1;
+      stateObj.conveyorDirections.upperSpeed = 36 + Math.min(20, sim.batchesCompleted * 3);
+      stateObj.conveyorDirections.lowerSpeed = sim.batchBannerTimer > 0 ? 54 : 28;
+
+      // Score & progress
+      stateObj.score.current = Math.floor(sim.score);
+      stateObj.score.best = Math.floor(sim.bestScore);
+      stateObj.score.multiplier = sim.inCore ? 2 : 1;
+
+      stateObj.levelProgress.assay = sim.smeltProgress;
+      stateObj.levelProgress.integrity = sim.integrity;
+      stateObj.levelProgress.batchesCompleted = sim.batchesCompleted;
+      stateObj.levelProgress.batchName = batch.name;
+      stateObj.levelProgress.inZone = sim.inZone;
+      stateObj.levelProgress.inCore = sim.inCore;
+    },
+  };
+
+  /* ============================================================================
    * 7. CRUCIBLE SIMULATION ENGINE
    * ========================================================================== */
   class CrucibleSim {
@@ -793,7 +936,34 @@
       this.state = 'TITLE'; // 'TITLE' | 'PLAYING' | 'PAUSED' | 'GAME_OVER'
       this.time = 0;
 
+      this._wasHoldingBellows = false;
+      this._wasHoldingVent = false;
+      this.gameState = this.initState();
+
       this.resetRun();
+    }
+
+    initState() {
+      return GameStateManager.initGameState(this.bestScore);
+    }
+
+    resetState(nextStatus = 'TITLE') {
+      this.state = nextStatus;
+      this._wasHoldingBellows = false;
+      this._wasHoldingVent = false;
+      return GameStateManager.resetGameState(this.gameState, this.player, this.bestScore, nextStatus);
+    }
+
+    updateState(dt) {
+      return GameStateManager.updateGameState(this.gameState, this, dt);
+    }
+
+    _recordActivation(type) {
+      if (!this.gameState || !this.gameState.activationCount) return;
+      if (Object.prototype.hasOwnProperty.call(this.gameState.activationCount, type)) {
+        this.gameState.activationCount[type] += 1;
+        this.gameState.activationCount.total += 1;
+      }
     }
 
     _loadBestScore() {
@@ -855,6 +1025,7 @@
       this.manometer.reset();
       this.player.reset();
       this.particles.clear();
+      this.resetState(this.state);
     }
 
     get currentBatch() {
@@ -880,7 +1051,7 @@
 
     startGame() {
       this.resetRun();
-      this.state = 'PLAYING';
+      this.resetState('PLAYING');
       this.sound.playClang();
       this.particles.spawnText(300, 310, 'FURNACE IGNITED', '#ffd166');
     }
@@ -892,6 +1063,7 @@
       } else if (this.state === 'PAUSED') {
         this.state = 'PLAYING';
       }
+      this.updateState(0);
     }
 
     sealLeakAt(lx, ly, viaKey = false) {
@@ -908,6 +1080,7 @@
           this.particles.spawnSpark(leak.x, leak.y, '#ffd166', 14);
           this.particles.spawnText(leak.x, leak.y - 24, 'SEALED +55', '#80ed99');
           this.player.triggerWorkAction(leak.x);
+          this._recordActivation('leakSeals');
           sealed = true;
           if (viaKey) break; // F seals one leak per press
         }
@@ -929,12 +1102,14 @@
         }
         this.particles.update(dt);
         this.sound.setContinuous(0, 0);
+        this.updateState(dt);
         return;
       }
 
       if (this.state !== 'PLAYING') {
         this.particles.update(dt);
         this.sound.setContinuous(0, 0);
+        this.updateState(dt);
         return;
       }
 
@@ -943,9 +1118,18 @@
       // 0. Update Playable Maintenance Worker (WASD / Arrow movement + AABB collisions)
       this.player.update(dt, input, this.particles, this.colliders, true);
 
-      // 1. Controls: Bellows & Vent
+      // 1. Controls: Bellows & Vent (and edge-triggered activation counting)
       const holdingBellows = input.isHoldingBellows(this.player);
       const holdingVent = input.isHoldingVent();
+
+      if (holdingBellows && !this._wasHoldingBellows) {
+        this._recordActivation('bellows');
+      }
+      if (holdingVent && !this._wasHoldingVent) {
+        this._recordActivation('vent');
+      }
+      this._wasHoldingBellows = holdingBellows;
+      this._wasHoldingVent = holdingVent;
 
       this.bellowsPower = MathUtils.lerp(
         this.bellowsPower,
@@ -1151,6 +1335,7 @@
         this.sound.playBatchComplete();
         this.particles.spawnSpark(300, 360, '#ffd166', 24);
         this.particles.spawnText(300, 295, `INGOT CAST! +${bonus}`, '#ffd166');
+        this.gameState.coolingTimers.slagQuench = 2.0;
       }
 
       // 9. Best Score & Game Over
@@ -1169,6 +1354,7 @@
       }
 
       this.particles.update(dt);
+      this.updateState(dt);
     }
   }
 
@@ -1483,8 +1669,9 @@
       ctx.strokeStyle = '#b58942';
       ctx.lineWidth = 2;
       ctx.stroke();
-      const tAngle = -Math.PI * 0.8 + (this.sim.bellowsPower * 1.4 + 0.3) * Math.PI * 0.7;
-      ctx.strokeStyle = '#ffd166';
+      const gs = this.sim.gameState;
+      const tAngle = -Math.PI * 0.8 + gs.tankStates.blastTank.level * Math.PI * 1.1;
+      ctx.strokeStyle = gs.tankStates.blastTank.active ? '#ffd166' : '#d4a359';
       ctx.lineWidth = 2;
       ctx.beginPath();
       ctx.moveTo(tx + tw / 2, ty + 150);
@@ -1493,6 +1680,7 @@
 
       // TWIN AUXILIARY CONDENSER TANKS (x=644..730, y=310..414)
       for (const [cx, label] of [[644, 'N2'], [692, 'HG']]) {
+        const tankInfo = label === 'N2' ? gs.tankStates.condenserN2 : gs.tankStates.condenserHg;
         const cGrad = ctx.createLinearGradient(cx, 0, cx + 38, 0);
         cGrad.addColorStop(0, '#28313d');
         cGrad.addColorStop(0.35, '#59677b');
@@ -1507,7 +1695,11 @@
         // Brass collar & warning stripe
         ctx.fillStyle = '#b58441';
         ctx.fillRect(cx + 8, 302, 22, 10);
-        ctx.fillStyle = label === 'HG' ? 'rgba(230, 57, 70, 0.65)' : 'rgba(76, 201, 240, 0.55)';
+        ctx.fillStyle = !tankInfo.stable
+          ? 'rgba(255, 77, 109, 0.85)'
+          : label === 'HG'
+            ? 'rgba(230, 57, 70, 0.65)'
+            : 'rgba(76, 201, 240, 0.55)';
         ctx.fillRect(cx + 2, 338, 34, 8);
         ctx.fillStyle = '#e5dcc8';
         ctx.font = 'bold 10px Consolas, monospace';
@@ -1564,15 +1756,17 @@
         }
       };
 
+      const conv = this.sim.gameState.conveyorDirections;
+
       // 1. Upper Ore Feed Conveyor feeding into Reagent Hopper (x=24..258, y=132)
-      drawBelt(24, 132, 234, 16, 36, 1, this.sim.nextReagent.color);
+      drawBelt(24, 132, 234, 16, conv.upperSpeed, conv.upperFeed, this.sim.nextReagent.color);
       // Support struts under upper conveyor
       ctx.fillStyle = '#333b49';
       ctx.fillRect(58, 148, 8, 34);
       ctx.fillRect(194, 148, 8, 34);
 
       // 2. Lower Ingot Output Conveyor (x=472..736, y=424)
-      drawBelt(472, 424, 264, 18, 28, 1, '#c89242');
+      drawBelt(472, 424, 264, 18, conv.lowerSpeed, conv.lowerOutput, '#c89242');
       // Conveyor legs down to floor plinth
       ctx.fillStyle = '#2d3440';
       ctx.fillRect(496, 442, 10, 30);
@@ -2707,7 +2901,9 @@
       ctx.lineWidth = 1.5;
       ctx.strokeRect(12, 12, W - 24, 64);
 
-      // Left: Title & Current Batch
+      const gs = this.sim.gameState;
+
+      // Left: Title & Current Level / Batch
       ctx.textAlign = 'left';
       ctx.fillStyle = '#e6c27a';
       ctx.font = 'bold 18px Consolas, monospace';
@@ -2716,7 +2912,7 @@
       ctx.fillStyle = '#a7b4c4';
       ctx.font = '12px Consolas, monospace';
       ctx.fillText(
-        `BATCH ${String(this.sim.batchesCompleted + 1).padStart(2, '0')} · ${this.sim.currentBatch.name}`,
+        `LVL ${String(gs.currentLevel).padStart(2, '0')} · ${gs.levelProgress.batchName}`,
         28,
         58
       );
@@ -2728,9 +2924,9 @@
         24,
         230,
         16,
-        this.sim.integrity / 100,
-        this.sim.integrity < 30 ? '#ff4d6d' : '#7ae582',
-        `HULL INTEGRITY ${Math.ceil(this.sim.integrity)}%`
+        gs.levelProgress.integrity / 100,
+        gs.levelProgress.integrity < 30 ? '#ff4d6d' : '#7ae582',
+        `HULL INTEGRITY ${Math.ceil(gs.levelProgress.integrity)}%`
       );
 
       // Center-Right: Smelt Progress Bar
@@ -2740,23 +2936,23 @@
         24,
         230,
         16,
-        this.sim.smeltProgress / 100,
+        gs.levelProgress.assay / 100,
         '#ffd166',
-        `SMELT ASSAY ${Math.floor(this.sim.smeltProgress)}%`
+        `SMELT ASSAY ${Math.floor(gs.levelProgress.assay)}%`
       );
 
-      // Score & Best
+      // Score, Activations & Best
       ctx.textAlign = 'right';
       ctx.fillStyle = '#ffd166';
       ctx.font = 'bold 16px Consolas, monospace';
-      ctx.fillText(`SCORE ${Math.floor(this.sim.score)}`, 1125, 36);
+      ctx.fillText(`SCORE ${gs.score.current}`, 1125, 36);
 
       ctx.fillStyle = '#9aa5b4';
       ctx.font = '12px Consolas, monospace';
-      ctx.fillText(`BEST ${Math.floor(this.sim.bestScore)}`, 1125, 58);
+      ctx.fillText(`ACT ${gs.activationCount.total} · BEST ${gs.score.best}`, 1125, 58);
 
       // Pause & Mute mini-buttons
-      this._drawIconBtn(ctx, CONFIG.CONTROLS.pause, this.sim.state === 'PAUSED' ? '▶' : '❚❚');
+      this._drawIconBtn(ctx, CONFIG.CONTROLS.pause, gs.gameStatus === 'PAUSED' ? '▶' : '❚❚');
       this._drawIconBtn(ctx, CONFIG.CONTROLS.mute, this.sound.muted ? '🔇' : '🔊');
     }
 
@@ -3082,6 +3278,15 @@
 
       this.renderer.render();
       this.rafId = requestAnimationFrame(this._loop);
+    }
+
+    getState() {
+      return this.sim.gameState;
+    }
+
+    resetState(status = 'TITLE') {
+      this.sim.resetRun();
+      return this.sim.resetState(status);
     }
 
     start() {
