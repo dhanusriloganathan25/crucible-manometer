@@ -1246,10 +1246,12 @@
           reserveTank: { pressure: 52, safeMin: 30, safeMax: 78, state: 'SAFE', active: false, enabled: false },
         },
         activationCount: {
+          manometer: 0,
           bellows: 0,
           vent: 0,
           leakSeals: 0,
           valves: 0,
+          conveyorReversals: 0,
           total: 0,
         },
         conveyorDirections: {
@@ -1257,6 +1259,10 @@
           lowerOutput: 1,
           upperSpeed: 36,
           lowerSpeed: 28,
+          upperOffset: 0,
+          lowerOffset: 0,
+          cartX: 520,
+          activationsToReverse: 3,
         },
         coolingTimers: {
           ventCooldown: 0,
@@ -1358,11 +1364,15 @@
       stateObj.coolingTimers.leakSpawn = Math.max(0, sim.leakSpawnCooldown);
       stateObj.coolingTimers.reagentDrop = Math.max(0, sim.reagentTimer);
 
-      // Conveyor directions & speeds adapt cleanly to current batch / status
-      stateObj.conveyorDirections.upperFeed = sim.state === 'PAUSED' ? 0 : 1;
-      stateObj.conveyorDirections.lowerOutput = sim.state === 'PAUSED' ? 0 : 1;
+      // Conveyor directions, smooth integrated offsets, & reversal countdown
+      stateObj.conveyorDirections.upperFeed = sim.state === 'PAUSED' ? 0 : sim.conveyorDirection;
+      stateObj.conveyorDirections.lowerOutput = sim.state === 'PAUSED' ? 0 : sim.conveyorDirection;
       stateObj.conveyorDirections.upperSpeed = 36 + Math.min(20, sim.batchesCompleted * 3);
       stateObj.conveyorDirections.lowerSpeed = sim.batchBannerTimer > 0 ? 54 : 28;
+      stateObj.conveyorDirections.upperOffset = sim.upperConveyorOffset;
+      stateObj.conveyorDirections.lowerOffset = sim.lowerConveyorOffset;
+      stateObj.conveyorDirections.cartX = sim.conveyorCart.x;
+      stateObj.conveyorDirections.activationsToReverse = 3 - (stateObj.activationCount.manometer % 3);
 
       // Score & progress
       stateObj.score.current = Math.floor(sim.score);
@@ -1400,6 +1410,16 @@
       this.colliders = CONFIG.FOUNDRY_COLLIDERS.map((c) =>
         CollisionSystem.createBox(c.x, c.y, c.w, c.h, c.kind, c.label)
       );
+      this.conveyorCart = { x: 520, y: 481, w: 32, h: 14 };
+      this.conveyorCartCollider = CollisionSystem.createBox(
+        this.conveyorCart.x,
+        this.conveyorCart.y,
+        this.conveyorCart.w,
+        this.conveyorCart.h,
+        'obstacle',
+        'CONVEYOR CART'
+      );
+      this.colliders.push(this.conveyorCartCollider);
       this.showColliders = false;
 
       this.bestScore = this._loadBestScore();
@@ -1433,6 +1453,21 @@
       if (Object.prototype.hasOwnProperty.call(this.gameState.activationCount, type)) {
         this.gameState.activationCount[type] += 1;
         this.gameState.activationCount.total += 1;
+
+        if (
+          type === 'manometer' &&
+          this.gameState.activationCount.manometer % 3 === 0
+        ) {
+          this.conveyorDirection *= -1;
+          this.gameState.activationCount.conveyorReversals += 1;
+          this.conveyorReversalFlash = 1.6;
+          this.sound.playClang();
+          const dirTag = this.conveyorDirection > 0 ? 'FWD >>' : 'REV <<';
+          this.particles.spawnSpark(140, 140, '#4cc9f0', 10);
+          this.particles.spawnSpark(604, 432, '#4cc9f0', 10);
+          this.particles.spawnText(140, 118, `BELT ${dirTag}`, '#4cc9f0');
+          this.particles.spawnText(604, 408, `CONVEYORS REVERSED (${dirTag})`, '#4cc9f0');
+        }
       }
     }
 
@@ -1497,6 +1532,13 @@
       this.blowoutTank = null;
       this.tutorialStep = 1;
       this.tutorialMoveDist = 0;
+      this.conveyorDirection = 1;
+      this.upperConveyorOffset = 0;
+      this.lowerConveyorOffset = 0;
+      this._lastTrimDir = 0;
+      this.conveyorReversalFlash = 0;
+      this.conveyorCart.x = 520;
+      this.conveyorCartCollider.x = 520;
 
       this.manometer.reset();
       this.tankNetwork.reset(0);
@@ -1522,6 +1564,11 @@
       this.blowoutTank = null;
       this.tutorialStep = this.batchIndex === 0 ? 1 : 4;
       this.tutorialMoveDist = 0;
+      this.conveyorDirection = 1;
+      this._lastTrimDir = 0;
+      this.conveyorReversalFlash = 0;
+      this.conveyorCart.x = 520;
+      this.conveyorCartCollider.x = 520;
       for (const leak of this.leaks) {
         leak.active = false;
         leak.age = 0;
@@ -1564,7 +1611,7 @@
         return;
       }
       const tap = this.tankNetwork.cycleAuxTap();
-      this._recordActivation('valves');
+      this._recordActivation('manometer');
       this.sound.playClang();
       this.particles.spawnText(1079, 152, `TAP ${tap.short}`, '#4cc9f0');
     }
@@ -1576,9 +1623,21 @@
         return;
       }
       const on = this.tankNetwork.toggleSiphonMode();
-      this._recordActivation('valves');
+      this._recordActivation('manometer');
       this.sound.playClang();
       this.particles.spawnText(1079, 444, on ? 'SIPHON BRIDGE ON' : 'DIRECT PUMP', on ? '#7ae582' : '#ffd166');
+    }
+
+    zeroManometerTrim() {
+      if (this.state !== 'PLAYING') return false;
+      const hadTrim = Math.abs(this.manometer.balanceTrimKpa) >= 0.5;
+      this.manometer.zeroTrim();
+      this.tankNetwork.onMechanismImpulse('zeroTrim', 0);
+      this.sound.playClang();
+      if (hadTrim) {
+        this._recordActivation('manometer');
+      }
+      return hadTrim;
     }
 
     get currentBatch() {
@@ -1663,6 +1722,8 @@
         if (Math.random() < dt * 4) {
           this.particles.spawnBubble(MathUtils.randRange(225, 375), 390, '#ffba52');
         }
+        this.upperConveyorOffset += 36 * dt;
+        this.lowerConveyorOffset += 28 * dt;
         this.particles.update(dt);
         this.sound.setContinuous(0, 0);
         this.updateState(dt);
@@ -1692,6 +1753,49 @@
       const holdingVent = input.isHoldingVent();
       const trimDir = input.getManometerTrimInput();
       this._activeTrimDir = trimDir;
+
+      if (trimDir !== 0 && trimDir !== this._lastTrimDir) {
+        const trimVal = this.manometer.balanceTrimKpa;
+        const canShift = !(trimDir > 0 && trimVal >= 24.9) && !(trimDir < 0 && trimVal <= -24.9);
+        if (canShift) {
+          this._recordActivation('manometer');
+        }
+      }
+      this._lastTrimDir = trimDir;
+
+      // 1B. Conveyor Motion, Dynamic Cart Collider & Directional Belt Carry Interactions
+      const upperSpeed = 36 + Math.min(20, this.batchesCompleted * 3);
+      const lowerSpeed = this.batchBannerTimer > 0 ? 54 : 28;
+      this.upperConveyorOffset += this.conveyorDirection * upperSpeed * dt;
+      this.lowerConveyorOffset += this.conveyorDirection * lowerSpeed * dt;
+      this.conveyorReversalFlash = Math.max(0, this.conveyorReversalFlash - dt);
+
+      const cartStep = this.conveyorDirection * lowerSpeed * 1.45 * dt;
+      this.conveyorCart.x += cartStep;
+      if (this.conveyorCart.x > 624) this.conveyorCart.x = 472;
+      if (this.conveyorCart.x < 472) this.conveyorCart.x = 624;
+      this.conveyorCartCollider.x = this.conveyorCart.x;
+
+      if (CollisionSystem.intersects(this.player.getBounds(), this.conveyorCartCollider)) {
+        const staticCols = this.colliders.filter((c) => c !== this.conveyorCartCollider);
+        const pushRes = CollisionSystem.resolveMovement(this.player, cartStep, 0, staticCols);
+        if (pushRes.hitX || CollisionSystem.intersects(this.player.getBounds(), this.conveyorCartCollider)) {
+          CollisionSystem.resolveMovement(this.player, 0, 15, staticCols);
+        }
+      }
+
+      const beltTrackZone = { x: 468, y: 478, w: 192, h: 20 };
+      const touchingConveyor =
+        CollisionSystem.intersects(this.player.getBounds(), beltTrackZone) ||
+        this.player.lastCollisionHits.some(
+          (h) => h.label === 'CONVEYOR PLINTH' || h.label === 'CONVEYOR CART'
+        );
+      if (touchingConveyor) {
+        const beltCarry = this.conveyorDirection * lowerSpeed * 1.15 * dt;
+        CollisionSystem.resolveMovement(this.player, beltCarry, 0, this.colliders);
+        this.player.x = MathUtils.clamp(this.player.x, CONFIG.PLAYER.MIN_X, CONFIG.PLAYER.MAX_X);
+        this.player.y = MathUtils.clamp(this.player.y, CONFIG.PLAYER.MIN_Y, CONFIG.PLAYER.MAX_Y);
+      }
 
       if (holdingBellows && !this._wasHoldingBellows) {
         this._recordActivation('bellows');
@@ -2579,21 +2683,30 @@
     }
 
     _drawConveyorBelts(ctx) {
-      const drawBelt = (x, y, w, h, speed, direction = 1, itemColor = '#d89b48') => {
+      const conv = this.sim.gameState.conveyorDirections;
+      const mano = this.sim.gameState.activationCount.manometer;
+      const flash = this.sim.conveyorReversalFlash > 0
+        ? 0.5 + 0.5 * Math.sin(this.sim.time * 22)
+        : 0;
+
+      const drawBelt = (x, y, w, h, offset, direction = 1, itemColor = '#d89b48') => {
+        const rev = direction < 0;
+        const accent = rev ? '#4cc9f0' : '#7ae582';
+
         // Steel frame
         ctx.fillStyle = '#252b36';
         this._roundRect(ctx, x, y, w, h, h * 0.5);
         ctx.fill();
-        ctx.strokeStyle = '#10141a';
-        ctx.lineWidth = 2;
+        ctx.strokeStyle = flash > 0 ? '#4cc9f0' : rev ? '#2e6f8e' : '#10141a';
+        ctx.lineWidth = flash > 0 ? 2.5 : 2;
         ctx.stroke();
 
-        // Moving belt cleats
+        // Moving belt cleats & glowing directional chevrons driven by integrated offset
         ctx.save();
         this._roundRect(ctx, x + 2, y + 2, w - 4, h - 4, h * 0.45);
         ctx.clip();
         const cleatSpacing = 22;
-        const shift = ((this.sim.time * speed * direction) % cleatSpacing + cleatSpacing) % cleatSpacing;
+        const shift = ((offset % cleatSpacing) + cleatSpacing) % cleatSpacing;
         ctx.strokeStyle = '#475163';
         ctx.lineWidth = 3;
         for (let cx = x - cleatSpacing + shift; cx < x + w + cleatSpacing; cx += cleatSpacing) {
@@ -2602,9 +2715,25 @@
           ctx.lineTo(cx, y + h - 1);
           ctx.stroke();
         }
+
+        // Subtle directional belt arrows
+        if (direction !== 0) {
+          const arrowDir = direction >= 0 ? 1 : -1;
+          ctx.strokeStyle = rev ? 'rgba(76, 201, 240, 0.55)' : 'rgba(122, 229, 130, 0.42)';
+          ctx.lineWidth = 1.6;
+          for (let ax = x - cleatSpacing + shift; ax < x + w + cleatSpacing; ax += cleatSpacing * 2) {
+            const ay = y + h * 0.5;
+            ctx.beginPath();
+            ctx.moveTo(ax - 3 * arrowDir, ay - 3);
+            ctx.lineTo(ax + 2 * arrowDir, ay);
+            ctx.lineTo(ax - 3 * arrowDir, ay + 3);
+            ctx.stroke();
+          }
+        }
         ctx.restore();
 
-        // End rollers
+        // End rollers with rotating spokes synced to integrated belt offset
+        const rollerAngle = offset / Math.max(4, h * 0.36);
         for (const rx of [x + h * 0.5, x + w - h * 0.5]) {
           ctx.fillStyle = '#6c7789';
           ctx.beginPath();
@@ -2613,11 +2742,18 @@
           ctx.strokeStyle = '#1b2028';
           ctx.lineWidth = 1.5;
           ctx.stroke();
+
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.moveTo(rx - Math.cos(rollerAngle) * h * 0.28, y + h * 0.5 - Math.sin(rollerAngle) * h * 0.28);
+          ctx.lineTo(rx + Math.cos(rollerAngle) * h * 0.28, y + h * 0.5 + Math.sin(rollerAngle) * h * 0.28);
+          ctx.stroke();
         }
 
-        // Animated cargo / ore chunks riding the top surface
+        // Animated cargo / ore chunks riding the top surface smoothly
         const itemSpan = 68;
-        const itemShift = ((this.sim.time * speed * direction) % itemSpan + itemSpan) % itemSpan;
+        const itemShift = ((offset % itemSpan) + itemSpan) % itemSpan;
         for (let ix = x + 16 + itemShift; ix < x + w - 18; ix += itemSpan) {
           ctx.fillStyle = itemColor;
           ctx.fillRect(ix - 8, y - 9, 16, 9);
@@ -2627,21 +2763,37 @@
         }
       };
 
-      const conv = this.sim.gameState.conveyorDirections;
-
       // 1. Upper Ore Feed Conveyor feeding into Reagent Hopper (x=24..258, y=132)
-      drawBelt(24, 132, 234, 16, conv.upperSpeed, conv.upperFeed, this.sim.nextReagent.color);
+      drawBelt(24, 132, 234, 16, conv.upperOffset, conv.upperFeed, this.sim.nextReagent.color);
       // Support struts under upper conveyor
       ctx.fillStyle = '#333b49';
       ctx.fillRect(58, 148, 8, 34);
       ctx.fillRect(194, 148, 8, 34);
 
       // 2. Lower Ingot Output Conveyor (x=472..736, y=424)
-      drawBelt(472, 424, 264, 18, conv.lowerSpeed, conv.lowerOutput, '#c89242');
+      drawBelt(472, 424, 264, 18, conv.lowerOffset, conv.lowerOutput, '#c89242');
       // Conveyor legs down to floor plinth
       ctx.fillStyle = '#2d3440';
       ctx.fillRect(496, 442, 10, 30);
       ctx.fillRect(702, 442, 10, 30);
+
+      // Compact belt direction & 3-activation reversal badge on Lower Conveyor frame
+      const rev = conv.lowerOutput < 0;
+      const stepMod = mano % 3;
+      ctx.fillStyle = 'rgba(13, 17, 23, 0.9)';
+      this._roundRect(ctx, 514, 445, 114, 15, 3);
+      ctx.fill();
+      ctx.strokeStyle = rev ? '#4cc9f0' : '#4a5568';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.font = 'bold 9px Consolas, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = rev ? '#4cc9f0' : '#7ae582';
+      ctx.fillText(
+        `${rev ? '<< REV' : 'FWD >>'} · ACT ${stepMod}/3`,
+        571,
+        456
+      );
     }
 
     _drawMetalPlatformsAndSlagChannel(ctx) {
@@ -2698,6 +2850,32 @@
       ctx.strokeStyle = '#11151c';
       ctx.lineWidth = 1.5;
       ctx.strokeRect(490, 464, 226, 16);
+
+      // Adjacent Floor Transfer Roller Strip (x=468..658, y=480..497) synced with lower belt
+      const conv = this.sim.gameState.conveyorDirections;
+      const rev = conv.lowerOutput < 0;
+      const trackShift = ((conv.lowerOffset * 1.45 % 20) + 20) % 20;
+      ctx.fillStyle = '#191f28';
+      ctx.fillRect(468, 480, 190, 17);
+      ctx.strokeStyle = rev ? '#2f6c8a' : '#3a4659';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(468, 480, 190, 17);
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(469, 481, 188, 15);
+      ctx.clip();
+      const arrowDir = conv.lowerOutput >= 0 ? 1 : -1;
+      ctx.strokeStyle = rev ? 'rgba(76, 201, 240, 0.55)' : 'rgba(255, 183, 3, 0.45)';
+      ctx.lineWidth = 1.6;
+      for (let tx = 452 + trackShift; tx < 672; tx += 20) {
+        ctx.beginPath();
+        ctx.moveTo(tx - 4 * arrowDir, 484);
+        ctx.lineTo(tx + 3 * arrowDir, 488.5);
+        ctx.lineTo(tx - 4 * arrowDir, 493);
+        ctx.stroke();
+      }
+      ctx.restore();
 
       // Front steel edge beam & hazard trim (y=544..558)
       ctx.fillStyle = '#2b323f';
@@ -3871,6 +4049,7 @@
 
     _drawFloorPropsAndWorker(ctx) {
       const items = [
+        { bottomY: this.sim.conveyorCart.y + this.sim.conveyorCart.h, draw: () => this._drawConveyorCartProp(ctx) },
         { bottomY: 506, draw: () => this._drawSlagBollard(ctx) },
         { bottomY: 516, draw: () => this._drawReserveTankProp(ctx) },
         { bottomY: 524, draw: () => this._drawSupplyCrateProp(ctx) },
@@ -3879,6 +4058,52 @@
       items.sort((a, b) => a.bottomY - b.bottomY);
       for (const item of items) {
         item.draw();
+      }
+    }
+
+    _drawConveyorCartProp(ctx) {
+      const cart = this.sim.conveyorCart;
+      const conv = this.sim.gameState.conveyorDirections;
+      const rev = conv.lowerOutput < 0;
+      const dir = conv.lowerOutput >= 0 ? 1 : -1;
+
+      ctx.fillStyle = 'rgba(0,0,0,0.42)';
+      ctx.beginPath();
+      ctx.ellipse(cart.x + cart.w * 0.5, cart.y + cart.h, 17, 4, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Cart chassis (collider: cart.x..cart.x+32, cart.y..cart.y+14)
+      ctx.fillStyle = '#2e3645';
+      this._roundRect(ctx, cart.x, cart.y - 4, cart.w, cart.h, 3);
+      ctx.fill();
+      ctx.strokeStyle = rev ? '#4cc9f0' : '#ffb703';
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+
+      // Warm ore/ingot cargo on cart
+      ctx.fillStyle = '#d89b48';
+      ctx.fillRect(cart.x + 5, cart.y - 9, cart.w - 10, 6);
+      ctx.strokeStyle = '#1e160c';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(cart.x + 5, cart.y - 9, cart.w - 10, 6);
+
+      // Directional arrow indicator on cart front/side
+      const midX = cart.x + cart.w * 0.5;
+      const midY = cart.y + 3;
+      ctx.fillStyle = rev ? '#4cc9f0' : '#7ae582';
+      ctx.beginPath();
+      ctx.moveTo(midX + 6 * dir, midY);
+      ctx.lineTo(midX - 3 * dir, midY - 3.5);
+      ctx.lineTo(midX - 3 * dir, midY + 3.5);
+      ctx.closePath();
+      ctx.fill();
+
+      // Rollers/wheels
+      for (const wx of [cart.x + 6, cart.x + cart.w - 6]) {
+        ctx.fillStyle = '#6c7789';
+        ctx.beginPath();
+        ctx.arc(wx, cart.y + cart.h - 2, 3, 0, Math.PI * 2);
+        ctx.fill();
       }
     }
 
@@ -4391,7 +4616,11 @@
 
       ctx.fillStyle = '#9aa5b4';
       ctx.font = '12px Consolas, monospace';
-      ctx.fillText(`ACT ${gs.activationCount.total} · BEST ${gs.score.best}`, 1125, 58);
+      ctx.fillText(
+        `ACT ${gs.activationCount.total} · MANO ${gs.activationCount.manometer % 3}/3 · BEST ${gs.score.best}`,
+        1125,
+        58
+      );
 
       // Pause & Mute mini-buttons
       this._drawIconBtn(ctx, CONFIG.CONTROLS.pause, gs.gameStatus === 'PAUSED' ? '▶' : '❚❚');
@@ -4844,9 +5073,7 @@
         this.input.consumeKeyPress('KeyV') ||
         (clicked && MathUtils.pointInRect(px, py, CONFIG.CONTROLS.trimZero))
       ) {
-        this.sim.manometer.zeroTrim();
-        this.sim.tankNetwork.onMechanismImpulse('zeroTrim', 0);
-        this.sound.playClang();
+        this.sim.zeroManometerTrim();
         return;
       }
 
