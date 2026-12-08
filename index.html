@@ -7,14 +7,92 @@
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-  <main id="game-shell" aria-label="Crucible Manometer Game">
-    <canvas id="game-canvas" width="1280" height="720"></canvas>
-    <noscript>
-      <div class="noscript-banner">
-        CRUCIBLE MANOMETER requires JavaScript and an HTML5 Canvas-capable browser.
-      </div>
-    </noscript>
-  </main>
+  <div id="app-frame" aria-label="Crucible Manometer Interface">
+    <header id="hud-top" class="hud-bar" aria-label="Primary Telemetry">
+      <section class="hud-group hud-level">
+        <span class="hud-kicker">LEVEL &amp; BATCH</span>
+        <div class="hud-row">
+          <span id="hud-level-badge" class="hud-badge">LVL 01</span>
+          <span id="hud-batch-name" class="hud-value">STARTER BAY · BRONZE</span>
+          <span id="hud-game-status" class="hud-pill state-warn">TITLE</span>
+        </div>
+      </section>
+
+      <section class="hud-group hud-player">
+        <span class="hud-kicker">PLAYER STATUS</span>
+        <div class="hud-row">
+          <span id="hud-player-state" class="hud-pill">IDLE</span>
+          <span id="hud-player-pos" class="hud-mono">X:510 Y:530</span>
+          <span id="hud-hull-text" class="hud-mono">HULL 100%</span>
+        </div>
+      </section>
+
+      <section class="hud-group hud-objective">
+        <div class="hud-row hud-space">
+          <span class="hud-kicker">OBJECTIVE PROGRESS</span>
+          <span id="hud-obj-text" class="hud-mono">ASSAY 0% · SPREAD 28.0 kPa</span>
+        </div>
+        <div class="hud-progress-track">
+          <div id="hud-assay-fill" class="hud-progress-fill"></div>
+        </div>
+      </section>
+
+      <section class="hud-group hud-score">
+        <span class="hud-kicker">SCORE</span>
+        <div class="hud-row">
+          <span id="hud-score-val" class="hud-score-num">0</span>
+          <span id="hud-mult-badge" class="hud-pill">×1</span>
+          <span id="hud-best-val" class="hud-mono">BEST 0</span>
+        </div>
+      </section>
+    </header>
+
+    <main id="stage-wrap" aria-label="Crucible Manometer Playable Canvas">
+      <canvas id="game-canvas" width="1280" height="720"></canvas>
+      <noscript>
+        <div class="noscript-banner">
+          CRUCIBLE MANOMETER requires JavaScript and an HTML5 Canvas-capable browser.
+        </div>
+      </noscript>
+    </main>
+
+    <footer id="hud-bottom" class="hud-bar" aria-label="Systems Telemetry">
+      <section class="hud-group hud-tanks">
+        <span class="hud-kicker">TANK PRESSURES (kPa)</span>
+        <div class="hud-row hud-tank-list">
+          <span id="hud-tank-blast" class="hud-chip">BLAST 66</span>
+          <span id="hud-tank-n2" class="hud-chip">N2 38</span>
+          <span id="hud-tank-hg" class="hud-chip is-stby">HG STBY</span>
+          <span id="hud-tank-res" class="hud-chip is-stby">RES STBY</span>
+        </div>
+      </section>
+
+      <section class="hud-group hud-activations">
+        <span class="hud-kicker">ACTIVATIONS</span>
+        <div class="hud-row">
+          <span id="hud-act-total" class="hud-value">TOTAL 0</span>
+          <span id="hud-act-mano" class="hud-pill">MANO 0 (3 TO REV)</span>
+        </div>
+      </section>
+
+      <section class="hud-group hud-conveyors">
+        <span class="hud-kicker">CONVEYOR DIRECTIONS</span>
+        <div class="hud-row">
+          <span id="hud-conv-feed" class="hud-chip">FEED &gt;&gt;</span>
+          <span id="hud-conv-out" class="hud-chip">OUT &gt;&gt;</span>
+          <span id="hud-conv-shuttle" class="hud-chip is-stby">SHUTTLE STBY</span>
+        </div>
+      </section>
+
+      <section class="hud-group hud-slag">
+        <span class="hud-kicker">SLAG COOLING</span>
+        <div class="hud-row">
+          <span id="hud-slag-cd" class="hud-pill">1080°C</span>
+          <span id="hud-slag-crust" class="hud-mono">CRUSTS 0</span>
+        </div>
+      </section>
+    </footer>
+  </div>
   <script src="game.js"></script>
 </body>
 </html>

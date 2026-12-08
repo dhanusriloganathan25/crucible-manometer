@@ -5586,11 +5586,173 @@
   }
 
   /* ============================================================================
+   * 8B. EXTERNAL DOM HEADS-UP DISPLAY CONTROLLER
+   * ========================================================================== */
+  class ExternalHudSync {
+    constructor() {
+      this.cache = new Map();
+      this.el = {
+        levelBadge: document.getElementById('hud-level-badge'),
+        batchName: document.getElementById('hud-batch-name'),
+        gameStatus: document.getElementById('hud-game-status'),
+        playerState: document.getElementById('hud-player-state'),
+        playerPos: document.getElementById('hud-player-pos'),
+        hullText: document.getElementById('hud-hull-text'),
+        objText: document.getElementById('hud-obj-text'),
+        assayFill: document.getElementById('hud-assay-fill'),
+        scoreVal: document.getElementById('hud-score-val'),
+        multBadge: document.getElementById('hud-mult-badge'),
+        bestVal: document.getElementById('hud-best-val'),
+        tankBlast: document.getElementById('hud-tank-blast'),
+        tankN2: document.getElementById('hud-tank-n2'),
+        tankHg: document.getElementById('hud-tank-hg'),
+        tankRes: document.getElementById('hud-tank-res'),
+        actTotal: document.getElementById('hud-act-total'),
+        actMano: document.getElementById('hud-act-mano'),
+        convFeed: document.getElementById('hud-conv-feed'),
+        convOut: document.getElementById('hud-conv-out'),
+        convShuttle: document.getElementById('hud-conv-shuttle'),
+        slagCd: document.getElementById('hud-slag-cd'),
+        slagCrust: document.getElementById('hud-slag-crust'),
+      };
+    }
+
+    _setText(key, text) {
+      const node = this.el[key];
+      if (!node) return;
+      const cacheKey = `t:${key}`;
+      if (this.cache.get(cacheKey) !== text) {
+        node.textContent = text;
+        this.cache.set(cacheKey, text);
+      }
+    }
+
+    _setClass(key, cls) {
+      const node = this.el[key];
+      if (!node) return;
+      const cacheKey = `c:${key}`;
+      if (this.cache.get(cacheKey) !== cls) {
+        node.className = cls;
+        this.cache.set(cacheKey, cls);
+      }
+    }
+
+    _tankClass(tank) {
+      if (!tank || tank.enabled === false) return 'hud-chip is-stby';
+      if (tank.state === 'CRITICAL') return 'hud-chip state-crit';
+      if (tank.state === 'WARNING') return 'hud-chip state-warn';
+      return 'hud-chip state-safe';
+    }
+
+    sync(sim) {
+      const gs = sim.gameState;
+      const prog = gs.levelProgress;
+      const pp = gs.playerPosition;
+      const tanks = gs.tankStates;
+      const act = gs.activationCount;
+      const conv = gs.conveyorDirections;
+      const cool = gs.coolingTimers;
+
+      this._setText('levelBadge', `LVL ${String(gs.currentLevel).padStart(2, '0')}`);
+      this._setText('batchName', prog.batchName);
+      this._setText('gameStatus', gs.gameStatus);
+      const statusCls =
+        gs.gameStatus === 'GAME_OVER'
+          ? 'hud-pill state-crit'
+          : gs.gameStatus === 'PLAYING' || gs.gameStatus === 'VICTORY'
+            ? 'hud-pill state-safe'
+            : 'hud-pill state-warn';
+      this._setClass('gameStatus', statusCls);
+
+      const risk = sim.tankNetwork.maxBlowoutRisk;
+      const pLabel = risk > 0 ? 'BLOWOUT RISK' : pp.state.toUpperCase();
+      this._setText('playerState', pLabel);
+      this._setClass(
+        'playerState',
+        risk > 0 ? 'hud-pill state-crit' : pp.state === 'walking' ? 'hud-pill is-rev' : 'hud-pill state-safe'
+      );
+      this._setText('playerPos', `X:${Math.round(pp.x)} Y:${Math.round(pp.y)}`);
+      const hull = Math.ceil(prog.integrity);
+      this._setText('hullText', `HULL ${hull}%`);
+
+      const tol = sim.currentEqTolerance;
+      const pct = Math.floor(prog.assay);
+      this._setText(
+        'objText',
+        `ASSAY ${pct}% · SPREAD ${prog.tankSpread.toFixed(1)}/${tol.toFixed(0)} kPa`
+      );
+      if (this.el.assayFill) {
+        const wStr = `${MathUtils.clamp(prog.assay, 0, 100).toFixed(1)}%`;
+        if (this.cache.get('w:assay') !== wStr) {
+          this.el.assayFill.style.width = wStr;
+          this.cache.set('w:assay', wStr);
+        }
+        this._setClass('assayFill', prog.puzzleReady ? 'hud-progress-fill is-locked' : 'hud-progress-fill');
+      }
+
+      this._setText('scoreVal', String(gs.score.current));
+      this._setText('multBadge', `×${gs.score.multiplier}`);
+      this._setClass('multBadge', gs.score.multiplier > 1 ? 'hud-pill state-warn' : 'hud-pill');
+      this._setText('bestVal', `BEST ${gs.score.best}`);
+
+      this._setText('tankBlast', `B ${Math.round(tanks.blastTank.pressure)}`);
+      this._setClass('tankBlast', this._tankClass(tanks.blastTank));
+
+      this._setText('tankN2', `N2 ${Math.round(tanks.condenserN2.pressure)}`);
+      this._setClass('tankN2', this._tankClass(tanks.condenserN2));
+
+      this._setText(
+        'tankHg',
+        tanks.condenserHg.enabled === false ? 'HG STBY' : `HG ${Math.round(tanks.condenserHg.pressure)}`
+      );
+      this._setClass('tankHg', this._tankClass(tanks.condenserHg));
+
+      this._setText(
+        'tankRes',
+        tanks.reserveTank.enabled === false ? 'RES STBY' : `RES ${Math.round(tanks.reserveTank.pressure)}`
+      );
+      this._setClass('tankRes', this._tankClass(tanks.reserveTank));
+
+      this._setText('actTotal', `TOTAL ${act.total}`);
+      const remRev = 3 - (act.manometer % 3);
+      this._setText('actMano', `MANO ${act.manometer} (${remRev}→REV)`);
+      this._setClass('actMano', remRev === 1 ? 'hud-pill state-warn' : 'hud-pill');
+
+      this._setText('convFeed', conv.upperFeed < 0 ? 'FEED << REV' : 'FEED FWD >>');
+      this._setClass('convFeed', conv.upperFeed < 0 ? 'hud-chip is-rev' : 'hud-chip state-safe');
+
+      this._setText('convOut', conv.lowerOutput < 0 ? 'OUT << REV' : 'OUT FWD >>');
+      this._setClass('convOut', conv.lowerOutput < 0 ? 'hud-chip is-rev' : 'hud-chip state-safe');
+
+      if (!conv.shuttleActive) {
+        this._setText('convShuttle', 'SHUTTLE STBY');
+        this._setClass('convShuttle', 'hud-chip is-stby');
+      } else {
+        this._setText('convShuttle', conv.frontShuttle < 0 ? 'SHUTTLE <<' : 'SHUTTLE >>');
+        this._setClass('convShuttle', conv.frontShuttle < 0 ? 'hud-chip is-rev' : 'hud-chip state-warn');
+      }
+
+      if (cool.nextCrustCountdown > 0) {
+        this._setText('slagCd', `CRUST ${cool.nextCrustCountdown.toFixed(1)}s · ${Math.round(cool.slagChannelTemp)}°C`);
+        this._setClass(
+          'slagCd',
+          cool.nextCrustCountdown <= 3.5 ? 'hud-pill state-warn' : 'hud-pill'
+        );
+      } else {
+        this._setText('slagCd', `${Math.round(cool.slagChannelTemp)}°C`);
+        this._setClass('slagCd', 'hud-pill');
+      }
+      this._setText('slagCrust', `CRUSTS ${cool.activeCrustCount}`);
+    }
+  }
+
+  /* ============================================================================
    * 9. MAIN GAME CONTROLLER & REQUESTANIMATIONFRAME LOOP
    * ========================================================================== */
   class Game {
     constructor(canvas) {
       this.canvas = canvas;
+      this.stageEl = canvas.parentElement;
       this.ctx = canvas.getContext('2d');
 
       this.sound = new SoundEngine();
@@ -5598,6 +5760,7 @@
       this.input = new InputController(canvas, this.sound);
       this.sim = new CrucibleSim(this.particles, this.sound);
       this.renderer = new Renderer(this.ctx, this.sim, this.input, this.sound);
+      this.hud = new ExternalHudSync();
 
       this.lastTime = 0;
       this.rafId = null;
@@ -5606,6 +5769,10 @@
       this._loop = this._loop.bind(this);
 
       window.addEventListener('resize', this._resize);
+      if (typeof ResizeObserver === 'function' && this.stageEl) {
+        this._stageObserver = new ResizeObserver(this._resize);
+        this._stageObserver.observe(this.stageEl);
+      }
       document.addEventListener('visibilitychange', () => {
         if (!document.hidden) {
           this.lastTime = performance.now();
@@ -5613,11 +5780,15 @@
       });
 
       this._resize();
+      this.hud.sync(this.sim);
     }
 
     _resize() {
-      const vw = window.innerWidth;
-      const vh = window.innerHeight;
+      const box = this.stageEl
+        ? this.stageEl.getBoundingClientRect()
+        : { width: window.innerWidth, height: window.innerHeight };
+      const vw = Math.max(1, box.width || window.innerWidth);
+      const vh = Math.max(1, box.height || window.innerHeight);
       const dpr = Math.min(window.devicePixelRatio || 1, CONFIG.MAX_DPR);
 
       this.canvas.width = Math.max(1, Math.floor(vw * dpr));
@@ -5816,6 +5987,7 @@
       this._handleDiscreteInputs();
       this.sim.update(dt, this.input);
       this.input.endFrame();
+      this.hud.sync(this.sim);
 
       // Clear physical canvas and apply logical 1280x720 DPR-aware transform
       this.ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -5839,7 +6011,9 @@
 
     resetState(status = 'TITLE') {
       this.sim.resetRun();
-      return this.sim.resetState(status);
+      const next = this.sim.resetState(status);
+      this.hud.sync(this.sim);
+      return next;
     }
 
     start() {

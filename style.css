@@ -9,7 +9,16 @@
 :root {
   --bg-void: #0a0c10;
   --bg-vignette: #131720;
+  --hud-bg: rgba(15, 19, 27, 0.96);
+  --hud-card: #161c27;
+  --hud-border: #534229;
   --text-brass: #e6c27a;
+  --text-light: #e7edf5;
+  --text-muted: #93a1b5;
+  --safe: #7ae582;
+  --warn: #ffb703;
+  --crit: #ff4d6d;
+  --cyan: #4cc9f0;
 }
 
 html,
@@ -25,14 +34,174 @@ body {
   touch-action: none;
 }
 
-#game-shell {
-  position: relative;
+#app-frame {
   width: 100vw;
   height: 100vh;
   display: flex;
+  flex-direction: column;
+  background: radial-gradient(circle at 50% 45%, var(--bg-vignette) 0%, var(--bg-void) 78%);
+}
+
+.hud-bar {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 6px 14px;
+  background: linear-gradient(180deg, #171c26 0%, #0e1218 100%);
+  border-bottom: 1.5px solid var(--hud-border);
+  z-index: 2;
+}
+
+#hud-bottom {
+  border-bottom: none;
+  border-top: 1.5px solid var(--hud-border);
+}
+
+.hud-group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 4px 10px;
+  background: var(--hud-card);
+  border: 1px solid #2b3445;
+  border-radius: 6px;
+  min-width: 0;
+}
+
+.hud-objective {
+  flex: 1 1 210px;
+  max-width: 340px;
+}
+
+.hud-kicker {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.hud-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.hud-space {
+  justify-content: space-between;
+}
+
+.hud-badge,
+.hud-pill,
+.hud-chip,
+.hud-mono,
+.hud-score-num,
+.hud-value {
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 12px;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.hud-badge {
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: #2b2316;
+  border: 1px solid #a88042;
+  color: #ffd166;
+  font-weight: 700;
+}
+
+.hud-value {
+  color: var(--text-light);
+  font-weight: 700;
+}
+
+.hud-score-num {
+  color: #ffd166;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.hud-mono {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.hud-pill,
+.hud-chip {
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: #10151e;
+  border: 1px solid #354154;
+  color: var(--text-light);
+  font-weight: 700;
+}
+
+.hud-progress-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 4px;
+  background: #0b0e14;
+  border: 1px solid #394457;
+  overflow: hidden;
+}
+
+.hud-progress-fill {
+  width: 0%;
+  height: 100%;
+  background: linear-gradient(90deg, #e69d35, #ffd166);
+  transition: width 80ms linear;
+}
+
+.hud-progress-fill.is-locked {
+  background: linear-gradient(90deg, #4cb87a, #7ae582);
+}
+
+.state-safe {
+  border-color: rgba(122, 229, 130, 0.55);
+  color: var(--safe);
+  background: rgba(122, 229, 130, 0.12);
+}
+
+.state-warn {
+  border-color: rgba(255, 183, 3, 0.6);
+  color: var(--warn);
+  background: rgba(255, 183, 3, 0.14);
+}
+
+.state-crit {
+  border-color: rgba(255, 77, 109, 0.75);
+  color: var(--crit);
+  background: rgba(255, 77, 109, 0.18);
+}
+
+.is-rev {
+  border-color: rgba(76, 201, 240, 0.65);
+  color: var(--cyan);
+  background: rgba(76, 201, 240, 0.12);
+}
+
+.is-stby {
+  border-color: #2c3442;
+  color: #6b7688;
+  background: #11151d;
+}
+
+#stage-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  display: flex;
   align-items: center;
   justify-content: center;
-  background: radial-gradient(circle at 50% 45%, var(--bg-vignette) 0%, var(--bg-void) 78%);
+  overflow: hidden;
 }
 
 #game-canvas {
@@ -51,4 +220,38 @@ body {
   font-size: 1rem;
   letter-spacing: 0.06em;
   text-align: center;
+}
+
+@media (max-width: 1100px) {
+  .hud-bar {
+    padding: 5px 8px;
+    gap: 6px 8px;
+  }
+
+  .hud-group {
+    padding: 3px 7px;
+  }
+
+  .hud-badge,
+  .hud-pill,
+  .hud-chip,
+  .hud-mono,
+  .hud-value {
+    font-size: 11px;
+  }
+}
+
+@media (max-width: 720px) {
+  .hud-kicker {
+    display: none;
+  }
+
+  .hud-bar {
+    padding: 4px 6px;
+    gap: 4px;
+  }
+
+  .hud-objective {
+    flex: 1 1 140px;
+  }
 }
