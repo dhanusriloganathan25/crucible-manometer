@@ -271,7 +271,7 @@
       return typeof entity.getBounds === 'function' ? entity.getBounds() : entity;
     }
 
-    static resolveMovement(entity, dx, dy, colliders) {
+    static resolveMovement(entity, dx, dy, colliders, ignoreCollider = null) {
       const result = { hitX: false, hitY: false, hits: [] };
       const maxStep = 4;
       const steps = Math.max(1, Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)) / maxStep));
@@ -284,7 +284,7 @@
           entity.x += stepX;
           let boxX = CollisionSystem.getEntityBounds(entity);
           for (const solid of colliders) {
-            if (solid.active === false) continue;
+            if (solid.active === false || solid === ignoreCollider) continue;
             if (!CollisionSystem.intersects(boxX, solid)) continue;
             if (stepX > 0) {
               entity.x = solid.x - boxX.w * 0.5;
@@ -303,7 +303,7 @@
           entity.y += stepY;
           let boxY = CollisionSystem.getEntityBounds(entity);
           for (const solid of colliders) {
-            if (solid.active === false) continue;
+            if (solid.active === false || solid === ignoreCollider) continue;
             if (!CollisionSystem.intersects(boxY, solid)) continue;
             if (stepY > 0) {
               entity.y = solid.y;
@@ -693,60 +693,82 @@
     constructor() {
       this.particles = [];
       this.texts = [];
+      this._pool = [];
     }
 
     clear() {
-      this.particles.length = 0;
+      while (this.particles.length > 0) {
+        if (this._pool.length < 240) this._pool.push(this.particles.pop());
+        else this.particles.pop();
+      }
       this.texts.length = 0;
     }
 
+    _pushParticle(kind, x, y, vx, vy, size, growth, maxLife, color) {
+      if (this.particles.length >= 220) {
+        const recycled = this.particles[0];
+        this.particles[0] = this.particles[this.particles.length - 1];
+        this.particles.pop();
+        if (this._pool.length < 240) this._pool.push(recycled);
+      }
+      const p = this._pool.length > 0 ? this._pool.pop() : {};
+      p.kind = kind;
+      p.x = x;
+      p.y = y;
+      p.vx = vx;
+      p.vy = vy;
+      p.size = size;
+      p.growth = growth;
+      p.life = 0;
+      p.maxLife = maxLife;
+      p.color = color;
+      this.particles.push(p);
+    }
+
     spawnSteam(x, y, vx = 0, vy = -120, size = 10) {
-      this.particles.push({
-        kind: 'steam',
+      this._pushParticle(
+        'steam',
         x,
         y,
-        vx: vx + MathUtils.randRange(-28, 28),
-        vy: vy + MathUtils.randRange(-35, 15),
-        size: size * MathUtils.randRange(0.75, 1.3),
-        growth: MathUtils.randRange(18, 34),
-        life: 0,
-        maxLife: MathUtils.randRange(0.55, 1.05),
-        color: '#dde6ef',
-      });
+        vx + MathUtils.randRange(-28, 28),
+        vy + MathUtils.randRange(-35, 15),
+        size * MathUtils.randRange(0.75, 1.3),
+        MathUtils.randRange(18, 34),
+        MathUtils.randRange(0.55, 1.05),
+        '#dde6ef'
+      );
     }
 
     spawnSpark(x, y, color = '#ffd166', count = 1) {
       for (let i = 0; i < count; i++) {
         const angle = MathUtils.randRange(0, Math.PI * 2);
         const speed = MathUtils.randRange(70, 230);
-        this.particles.push({
-          kind: 'spark',
+        this._pushParticle(
+          'spark',
           x,
           y,
-          vx: Math.cos(angle) * speed,
-          vy: Math.sin(angle) * speed - 40,
-          size: MathUtils.randRange(2, 4.2),
-          growth: 0,
-          life: 0,
-          maxLife: MathUtils.randRange(0.25, 0.55),
-          color,
-        });
+          Math.cos(angle) * speed,
+          Math.sin(angle) * speed - 40,
+          MathUtils.randRange(2, 4.2),
+          0,
+          MathUtils.randRange(0.25, 0.55),
+          color
+        );
       }
     }
 
     spawnBubble(x, y, color = '#ffbe55') {
-      this.particles.push({
-        kind: 'bubble',
+      this._pushParticle(
+        'bubble',
         x,
         y,
-        vx: MathUtils.randRange(-12, 12),
-        vy: MathUtils.randRange(-48, -22),
-        size: MathUtils.randRange(3, 6.5),
-        growth: -1.5,
-        life: 0,
-        maxLife: MathUtils.randRange(0.5, 0.95),
-        color,
-      });
+        MathUtils.randRange(-12, 12),
+        MathUtils.randRange(-48, -22),
+        MathUtils.randRange(3, 6.5),
+        -1.5,
+        MathUtils.randRange(0.5, 0.95),
+        color
+      );
     }
 
     spawnText(x, y, text, color = '#ffe599') {
@@ -766,7 +788,10 @@
         const p = this.particles[i];
         p.life += dt;
         if (p.life >= p.maxLife) {
-          this.particles.splice(i, 1);
+          const lastIdx = this.particles.length - 1;
+          if (i !== lastIdx) this.particles[i] = this.particles[lastIdx];
+          this.particles.pop();
+          if (this._pool.length < 240) this._pool.push(p);
           continue;
         }
         p.x += p.vx * dt;
@@ -786,14 +811,12 @@
         const t = this.texts[i];
         t.life += dt;
         if (t.life >= t.maxLife) {
-          this.texts.splice(i, 1);
+          const lastIdx = this.texts.length - 1;
+          if (i !== lastIdx) this.texts[i] = this.texts[lastIdx];
+          this.texts.pop();
           continue;
         }
         t.y += t.vy * dt;
-      }
-
-      if (this.particles.length > 220) {
-        this.particles.splice(0, this.particles.length - 220);
       }
     }
   }
@@ -1723,7 +1746,12 @@
       stateObj.levelProgress.auxRightKpa = sim.tankNetwork.auxRightKpa;
       stateObj.levelProgress.auxDeltaP = sim.tankNetwork.auxDeltaP;
       stateObj.levelProgress.siphonMode = sim.tankNetwork.siphonMode;
-      stateObj.levelProgress.valves = { ...sim.tankNetwork.valves };
+      const vSrc = sim.tankNetwork.valves;
+      const vDst = stateObj.levelProgress.valves;
+      vDst.v1 = vSrc.v1;
+      vDst.v2 = vSrc.v2;
+      vDst.v3 = vSrc.v3;
+      vDst.v4 = vSrc.v4;
     },
   };
 
@@ -2473,12 +2501,11 @@
       this.conveyorCartCollider.x = this.conveyorCart.x;
 
       if (CollisionSystem.intersects(this.player.getBounds(), this.conveyorCartCollider)) {
-        const staticCols = this.colliders.filter((c) => c !== this.conveyorCartCollider);
-        const pushRes = CollisionSystem.resolveMovement(this.player, cartStep, 0, staticCols);
+        const pushRes = CollisionSystem.resolveMovement(this.player, cartStep, 0, this.colliders, this.conveyorCartCollider);
         if (pushRes.hitX || CollisionSystem.intersects(this.player.getBounds(), this.conveyorCartCollider)) {
-          CollisionSystem.resolveMovement(this.player, 0, 15, staticCols);
+          CollisionSystem.resolveMovement(this.player, 0, 15, this.colliders, this.conveyorCartCollider);
           if (CollisionSystem.intersects(this.player.getBounds(), this.conveyorCartCollider)) {
-            CollisionSystem.resolveMovement(this.player, 0, -24, staticCols);
+            CollisionSystem.resolveMovement(this.player, 0, -24, this.colliders, this.conveyorCartCollider);
           }
         }
         this.player.x = MathUtils.clamp(this.player.x, CONFIG.PLAYER.MIN_X, CONFIG.PLAYER.MAX_X);
@@ -2513,12 +2540,11 @@
         this.shuttleCartCollider.x = this.shuttleCart.x;
 
         if (CollisionSystem.intersects(this.player.getBounds(), this.shuttleCartCollider)) {
-          const staticCols = this.colliders.filter((c) => c !== this.shuttleCartCollider);
-          const pushRes = CollisionSystem.resolveMovement(this.player, shuttleStep, 0, staticCols);
+          const pushRes = CollisionSystem.resolveMovement(this.player, shuttleStep, 0, this.colliders, this.shuttleCartCollider);
           if (pushRes.hitX || CollisionSystem.intersects(this.player.getBounds(), this.shuttleCartCollider)) {
-            CollisionSystem.resolveMovement(this.player, 0, 15, staticCols);
+            CollisionSystem.resolveMovement(this.player, 0, 15, this.colliders, this.shuttleCartCollider);
             if (CollisionSystem.intersects(this.player.getBounds(), this.shuttleCartCollider)) {
-              CollisionSystem.resolveMovement(this.player, 0, -24, staticCols);
+              CollisionSystem.resolveMovement(this.player, 0, -24, this.colliders, this.shuttleCartCollider);
             }
           }
           this.player.x = MathUtils.clamp(this.player.x, CONFIG.PLAYER.MIN_X, CONFIG.PLAYER.MAX_X);
@@ -2634,7 +2660,10 @@
       // 4B. Active Cooling Molten-Slag Channels -> Solid Crust Obstacles
       this.slagSpawnCooldown -= dt;
       const maxActiveSlag = this.batchIndex === 0 ? 1 : this.batchIndex >= 3 ? 3 : 2;
-      const activeSlagCount = this.slagChannels.filter((c) => c.phase !== 'DORMANT').length;
+      let activeSlagCount = 0;
+      for (let i = 0; i < this.slagChannels.length; i++) {
+        if (this.slagChannels[i].phase !== 'DORMANT') activeSlagCount++;
+      }
       if (this.slagSpawnCooldown <= 0 && activeSlagCount < maxActiveSlag) {
         let chosen = null;
         for (let tries = 0; tries < this.slagChannels.length; tries++) {
@@ -3038,6 +3067,71 @@
       this.input = input;
       this.sound = sound;
       this._hoverMap = {};
+      this._grads = {};
+      this._staticBgCanvas = null;
+      this._depthEntries = Array.from({ length: 10 }, () => ({ bottomY: 0, kind: '', ch: null }));
+      this._initStaticLayers();
+    }
+
+    _initStaticLayers() {
+      if (typeof document === 'undefined') return;
+      const W = CONFIG.LOGICAL_WIDTH;
+      const H = CONFIG.LOGICAL_HEIGHT;
+      const scale = Math.min(window.devicePixelRatio || 1, CONFIG.MAX_DPR);
+
+      const off = document.createElement('canvas');
+      off.width = Math.max(1, Math.floor(W * scale));
+      off.height = Math.max(1, Math.floor(H * scale));
+      const sctx = off.getContext('2d', { alpha: false }) || off.getContext('2d');
+      if (!sctx) return;
+
+      sctx.setTransform(scale, 0, 0, scale, 0, 0);
+
+      // Deep foundry interior static backdrop + slag glow + outer frame + brick walls & I-beams
+      const bg = sctx.createLinearGradient(0, 0, 0, H);
+      bg.addColorStop(0, '#0e1118');
+      bg.addColorStop(0.55, '#151923');
+      bg.addColorStop(1, '#0b0d12');
+      sctx.fillStyle = bg;
+      sctx.fillRect(0, 0, W, H);
+
+      const slagGlow = sctx.createLinearGradient(0, 520, 0, 630);
+      slagGlow.addColorStop(0, 'rgba(255, 95, 24, 0)');
+      slagGlow.addColorStop(0.65, 'rgba(255, 95, 24, 0.14)');
+      slagGlow.addColorStop(1, 'rgba(255, 95, 24, 0)');
+      sctx.fillStyle = slagGlow;
+      sctx.fillRect(16, 520, 740, 110);
+
+      sctx.strokeStyle = '#3c3428';
+      sctx.lineWidth = 2;
+      sctx.strokeRect(10, 10, W - 20, H - 20);
+
+      this._drawFoundryWallsAndBeams(sctx, W, H);
+      this._staticBgCanvas = off;
+    }
+
+    _getManifoldGrad(ctx) {
+      if (!this._grads.manifold) {
+        const pipeY = 274;
+        const g = ctx.createLinearGradient(0, pipeY - 14, 0, pipeY + 14);
+        g.addColorStop(0, '#5d4227');
+        g.addColorStop(0.35, '#d39f5a');
+        g.addColorStop(0.65, '#8f6234');
+        g.addColorStop(1, '#3c2916');
+        this._grads.manifold = g;
+      }
+      return this._grads.manifold;
+    }
+
+    _getDeckGrad(ctx) {
+      if (!this._grads.deck) {
+        const g = ctx.createLinearGradient(0, 464, 0, 548);
+        g.addColorStop(0, '#1e242e');
+        g.addColorStop(0.5, '#29313e');
+        g.addColorStop(1, '#313a48');
+        this._grads.deck = g;
+      }
+      return this._grads.deck;
     }
 
     render() {
@@ -3055,7 +3149,9 @@
       }
 
       this._drawWorkshopBackdrop(ctx, W, H);
-      this._drawFoundryWallsAndBeams(ctx, W, H);
+      if (!this._staticBgCanvas) {
+        this._drawFoundryWallsAndBeams(ctx, W, H);
+      }
       this._drawBackgroundPipesAndTanks(ctx);
       this._drawConveyorBelts(ctx);
       this._drawMetalPlatformsAndSlagChannel(ctx);
@@ -3141,34 +3237,37 @@
     }
 
     _drawWorkshopBackdrop(ctx, W, H) {
-      // Deep foundry interior atmosphere
-      const bg = ctx.createLinearGradient(0, 0, 0, H);
-      bg.addColorStop(0, '#0e1118');
-      bg.addColorStop(0.55, '#151923');
-      bg.addColorStop(1, '#0b0d12');
-      ctx.fillStyle = bg;
-      ctx.fillRect(0, 0, W, H);
+      if (this._staticBgCanvas) {
+        ctx.drawImage(this._staticBgCanvas, 0, 0, W, H);
+      } else {
+        // Deep foundry interior atmosphere fallback
+        const bg = ctx.createLinearGradient(0, 0, 0, H);
+        bg.addColorStop(0, '#0e1118');
+        bg.addColorStop(0.55, '#151923');
+        bg.addColorStop(1, '#0b0d12');
+        ctx.fillStyle = bg;
+        ctx.fillRect(0, 0, W, H);
 
-      // Warm crucible & slag trench ambient glow
-      const heatGlow = ctx.createRadialGradient(300, 410, 35, 300, 410, 430);
+        const slagGlow = ctx.createLinearGradient(0, 520, 0, 630);
+        slagGlow.addColorStop(0, 'rgba(255, 95, 24, 0)');
+        slagGlow.addColorStop(0.65, 'rgba(255, 95, 24, 0.14)');
+        slagGlow.addColorStop(1, 'rgba(255, 95, 24, 0)');
+        ctx.fillStyle = slagGlow;
+        ctx.fillRect(16, 520, 740, 110);
+
+        ctx.strokeStyle = '#3c3428';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(10, 10, W - 20, H - 20);
+      }
+
+      // Dynamic warm crucible ambient glow pulse
       const glowAlpha = 0.16 + this.sim.bellowsPower * 0.14;
-      heatGlow.addColorStop(0, `rgba(255, 128, 38, ${glowAlpha})`);
-      heatGlow.addColorStop(0.55, `rgba(214, 72, 22, ${glowAlpha * 0.45})`);
+      const heatGlow = ctx.createRadialGradient(300, 410, 35, 300, 410, 430);
+      heatGlow.addColorStop(0, `rgba(255, 128, 38, ${glowAlpha.toFixed(3)})`);
+      heatGlow.addColorStop(0.55, `rgba(214, 72, 22, ${(glowAlpha * 0.45).toFixed(3)})`);
       heatGlow.addColorStop(1, 'rgba(255, 128, 38, 0)');
       ctx.fillStyle = heatGlow;
-      ctx.fillRect(0, 0, W, H);
-
-      const slagGlow = ctx.createLinearGradient(0, 520, 0, 630);
-      slagGlow.addColorStop(0, 'rgba(255, 95, 24, 0)');
-      slagGlow.addColorStop(0.65, 'rgba(255, 95, 24, 0.14)');
-      slagGlow.addColorStop(1, 'rgba(255, 95, 24, 0)');
-      ctx.fillStyle = slagGlow;
-      ctx.fillRect(16, 520, 740, 110);
-
-      // Outer brass stage frame
-      ctx.strokeStyle = '#3c3428';
-      ctx.lineWidth = 2;
-      ctx.strokeRect(10, 10, W - 20, H - 20);
+      ctx.fillRect(10, 78, 748, 560);
     }
 
     _drawFoundryWallsAndBeams(ctx, W, H) {
@@ -3783,11 +3882,7 @@
       ctx.stroke();
 
       // 2. Main 2.5D Steel Floor Deck Platform (y=464..558)
-      const deckGrad = ctx.createLinearGradient(0, 464, 0, 548);
-      deckGrad.addColorStop(0, '#1e242e');
-      deckGrad.addColorStop(0.5, '#29313e');
-      deckGrad.addColorStop(1, '#313a48');
-      ctx.fillStyle = deckGrad;
+      ctx.fillStyle = this._getDeckGrad(ctx);
       ctx.fillRect(18, 464, 736, 94);
 
       // Perspective steel plate seams across the walkable foundry deck
@@ -4099,13 +4194,7 @@
     _drawConnectingManifold(ctx) {
       // Main brass/copper conduit from Crucible (x=395) -> Gauge (x=605) -> Manometer Left Limb (x=855)
       const pipeY = 274;
-      const grad = ctx.createLinearGradient(0, pipeY - 14, 0, pipeY + 14);
-      grad.addColorStop(0, '#5d4227');
-      grad.addColorStop(0.35, '#d39f5a');
-      grad.addColorStop(0.65, '#8f6234');
-      grad.addColorStop(1, '#3c2916');
-
-      ctx.fillStyle = grad;
+      ctx.fillStyle = this._getManifoldGrad(ctx);
       ctx.fillRect(390, pipeY - 12, 465, 24);
       ctx.strokeStyle = '#24180c';
       ctx.lineWidth = 2;
@@ -5215,30 +5304,57 @@
     }
 
     _drawFloorPropsAndWorker(ctx) {
-      const items = [
-        { bottomY: this.sim.conveyorCart.y + this.sim.conveyorCart.h, draw: () => this._drawConveyorCartProp(ctx) },
-        { bottomY: 506, draw: () => this._drawSlagBollard(ctx) },
-        { bottomY: 516, draw: () => this._drawReserveTankProp(ctx) },
-        { bottomY: 524, draw: () => this._drawSupplyCrateProp(ctx) },
-        { bottomY: this.sim.player.y, draw: () => this._drawWorker(ctx) },
-      ];
+      const pool = this._depthEntries;
+      let count = 0;
+
+      const pushEntry = (bottomY, kind, ch = null) => {
+        const entry = pool[count++];
+        entry.bottomY = bottomY;
+        entry.kind = kind;
+        entry.ch = ch;
+      };
+
+      pushEntry(this.sim.conveyorCart.y + this.sim.conveyorCart.h, 'conveyorCart');
+      pushEntry(506, 'bollard');
+      pushEntry(516, 'reserve');
+      pushEntry(524, 'crate');
+      pushEntry(this.sim.player.y, 'worker');
       if (this.sim.batchIndex >= 2) {
-        items.push({
-          bottomY: this.sim.shuttleCart.y + this.sim.shuttleCart.h,
-          draw: () => this._drawShuttleCartProp(ctx),
-        });
+        pushEntry(this.sim.shuttleCart.y + this.sim.shuttleCart.h, 'shuttleCart');
       }
-      for (const ch of this.sim.slagChannels) {
+      for (let i = 0; i < this.sim.slagChannels.length; i++) {
+        const ch = this.sim.slagChannels[i];
         if (ch.phase === 'CRUST') {
-          items.push({
-            bottomY: ch.y + ch.h,
-            draw: () => this._drawSlagCrustProp(ctx, ch),
-          });
+          pushEntry(ch.y + ch.h, 'crust', ch);
         }
       }
-      items.sort((a, b) => a.bottomY - b.bottomY);
-      for (const item of items) {
-        item.draw();
+
+      // Insertion sort in-place on <= 9 entries (zero GC allocations)
+      for (let i = 1; i < count; i++) {
+        const keyY = pool[i].bottomY;
+        const keyKind = pool[i].kind;
+        const keyCh = pool[i].ch;
+        let j = i - 1;
+        while (j >= 0 && pool[j].bottomY > keyY) {
+          pool[j + 1].bottomY = pool[j].bottomY;
+          pool[j + 1].kind = pool[j].kind;
+          pool[j + 1].ch = pool[j].ch;
+          j--;
+        }
+        pool[j + 1].bottomY = keyY;
+        pool[j + 1].kind = keyKind;
+        pool[j + 1].ch = keyCh;
+      }
+
+      for (let i = 0; i < count; i++) {
+        const e = pool[i];
+        if (e.kind === 'conveyorCart') this._drawConveyorCartProp(ctx);
+        else if (e.kind === 'bollard') this._drawSlagBollard(ctx);
+        else if (e.kind === 'reserve') this._drawReserveTankProp(ctx);
+        else if (e.kind === 'crate') this._drawSupplyCrateProp(ctx);
+        else if (e.kind === 'worker') this._drawWorker(ctx);
+        else if (e.kind === 'shuttleCart') this._drawShuttleCartProp(ctx);
+        else if (e.kind === 'crust') this._drawSlagCrustProp(ctx, e.ch);
       }
     }
 
@@ -5787,28 +5903,32 @@
     }
 
     _drawParticles(ctx) {
-      for (const p of this.sim.particles.particles) {
-        const t = p.life / p.maxLife;
-        const alpha = 1 - t;
-        ctx.save();
+      const particles = this.sim.particles.particles;
+      const texts = this.sim.particles.texts;
+      if (particles.length === 0 && texts.length === 0) return;
+
+      ctx.save();
+      for (let i = 0; i < particles.length; i++) {
+        const p = particles[i];
+        const alpha = 1 - p.life / p.maxLife;
         ctx.globalAlpha = alpha * (p.kind === 'steam' ? 0.55 : 0.95);
         ctx.fillStyle = p.color;
         ctx.beginPath();
         ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
         ctx.fill();
-        ctx.restore();
       }
 
-      for (const txt of this.sim.particles.texts) {
-        const alpha = 1 - txt.life / txt.maxLife;
-        ctx.save();
-        ctx.globalAlpha = alpha;
+      if (texts.length > 0) {
         ctx.font = 'bold 14px Consolas, monospace';
         ctx.textAlign = 'center';
-        ctx.fillStyle = txt.color;
-        ctx.fillText(txt.text, txt.x, txt.y);
-        ctx.restore();
+        for (let i = 0; i < texts.length; i++) {
+          const txt = texts[i];
+          ctx.globalAlpha = 1 - txt.life / txt.maxLife;
+          ctx.fillStyle = txt.color;
+          ctx.fillText(txt.text, txt.x, txt.y);
+        }
       }
+      ctx.restore();
     }
 
     _drawTopHUD(ctx, W) {
@@ -7084,7 +7204,7 @@
     constructor(canvas) {
       this.canvas = canvas;
       this.stageEl = canvas.parentElement;
-      this.ctx = canvas.getContext('2d');
+      this.ctx = canvas.getContext('2d', { alpha: false }) || canvas.getContext('2d');
 
       this.sound = new SoundEngine();
       this.particles = new ParticleSystem();
@@ -7572,7 +7692,10 @@
 
       // Clear physical canvas and apply logical 1280x720 DPR-aware transform
       this.ctx.setTransform(1, 0, 0, 1, 0, 0);
-      this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+      if (this.offsetX > 0 || this.offsetY > 0) {
+        this.ctx.fillStyle = '#0a0c10';
+        this.ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
+      }
       this.ctx.setTransform(
         this.dpr * this.scale,
         0,
