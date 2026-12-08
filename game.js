@@ -1408,13 +1408,19 @@
         if (this.valves.v1 && trimActive) {
           const flow = pumpRate * dt;
           if (flow > 0) {
-            const actual = Math.min(flow, Math.max(0, blastTank.pressure - 8));
-            blastTank.pressure -= actual;
-            condenserN2.pressure += actual;
+            const actual = Math.min(
+              flow,
+              Math.max(0, (blastTank.pressure - 8) * blastTank.capacity)
+            );
+            blastTank.pressure -= actual / blastTank.capacity;
+            condenserN2.pressure += actual / condenserN2.capacity;
           } else if (flow < 0) {
-            const actual = Math.min(-flow, Math.max(0, condenserN2.pressure - 8));
-            condenserN2.pressure -= actual;
-            blastTank.pressure += actual;
+            const actual = Math.min(
+              -flow,
+              Math.max(0, (condenserN2.pressure - 8) * condenserN2.capacity)
+            );
+            condenserN2.pressure -= actual / condenserN2.capacity;
+            blastTank.pressure += actual / blastTank.capacity;
           }
           this.edgeFlows.v1 = pumpRate;
         }
@@ -1637,10 +1643,15 @@
     },
 
     updateGameState(stateObj, sim, dt) {
-      const batch = sim.currentBatch;
+      const isVictory = sim.state === 'VICTORY';
+      const batch = isVictory
+        ? CONFIG.BATCHES[CONFIG.BATCHES.length - 1]
+        : sim.currentBatch;
       const halfBand = batch.bandWidth * 0.5;
 
-      stateObj.currentLevel = sim.batchesCompleted + 1;
+      stateObj.currentLevel = isVictory
+        ? CONFIG.BATCHES.length
+        : sim.batchesCompleted + 1;
       stateObj.gameStatus = sim.state;
 
       stateObj.playerPosition.x = sim.player.x;
@@ -2401,14 +2412,6 @@
         // Gentle idle oscillation & industrial ambient FX on main menu
         this.pressure = 48 + Math.sin(this.time * 1.1) * 10;
         this.manometer.update(dt, this.pressure);
-        this.tankNetwork.update(dt, {
-          manifoldPressure: this.pressure,
-          manometerKpa: this.manometer.mercuryKpa,
-          bellowsPower: 0.25,
-          ventOpen: 0,
-          trimDir: 0,
-          activeLeaks: 0,
-        });
         this.manometer.evaluatePressureState(this.pressure, this.targetCenter, this.currentBatch.bandWidth, true);
         this.player.update(dt, input, null, this.colliders, false);
         this.bellowsPower = 0.25 + 0.15 * Math.sin(this.time * 2);
@@ -3142,7 +3145,7 @@
       ctx.save();
 
       // Apply subtle camera shake on overpressure / rupture
-      if (this.sim.shake > 0.1) {
+      if (this.sim.shake > 0.1 && this.sim.state !== 'GAME_OVER') {
         const sx = (Math.random() - 0.5) * this.sim.shake * 1.8;
         const sy = (Math.random() - 0.5) * this.sim.shake * 1.8;
         ctx.translate(sx, sy);
