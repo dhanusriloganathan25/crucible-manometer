@@ -19,10 +19,17 @@
     PRESSURE_MAX: 120,
     REDLINE_KPA: 95,
     STALL_KPA: 15,
+    WARNING_HIGH_KPA: 88,
+    WARNING_LOW_KPA: 22,
 
-    // U-Tube Manometer physics (damped spring fluid column)
+    // U-Tube Manometer hydrostatic & fluid physics
     MERCURY_STIFFNESS: 48,
     MERCURY_DAMPING: 8.6,
+    SLAG_RHO: 6800,
+    GRAVITY: 9.81,
+    COLUMN_TOTAL_MM: 1000,
+    COLUMN_MIN_MM: 50,
+    COLUMN_MAX_MM: 950,
 
     // Batches / Alloys
     BATCHES: [
@@ -768,11 +775,37 @@
       this.dialKpa = 45;
       this.sloshWave = 0;
       this.balanceTrimKpa = 0;
-      this.deltaP = -15;
+      this.leftHeightMm = 612.5;
+      this.rightHeightMm = 387.5;
+      this.heightDiffMm = -225;
+      this.deltaP = (this.heightDiffMm * CONFIG.SLAG_RHO * CONFIG.GRAVITY) / 1000000;
+      this.pressureState = 'SAFE'; // 'SAFE' | 'WARNING' | 'CRITICAL'
     }
 
     zeroTrim() {
       this.balanceTrimKpa = 0;
+    }
+
+    evaluatePressureState(rawPressure, targetCenter, bandWidth, inZone) {
+      const peakP = Math.max(rawPressure, this.mercuryKpa);
+      const deviation = Math.abs(this.mercuryKpa - targetCenter);
+
+      if (
+        peakP >= CONFIG.REDLINE_KPA ||
+        this.mercuryKpa <= CONFIG.STALL_KPA ||
+        deviation > bandWidth * 1.45
+      ) {
+        this.pressureState = 'CRITICAL';
+      } else if (
+        !inZone ||
+        peakP >= CONFIG.WARNING_HIGH_KPA ||
+        this.mercuryKpa <= CONFIG.WARNING_LOW_KPA
+      ) {
+        this.pressureState = 'WARNING';
+      } else {
+        this.pressureState = 'SAFE';
+      }
+      return this.pressureState;
     }
 
     update(dt, truePressure, trimDir = 0) {
@@ -803,8 +836,14 @@
         CONFIG.PRESSURE_MAX
       );
 
-      // Signed pressure difference between left (crucible) and right (reference) columns
-      this.deltaP = this.mercuryKpa - 60;
+      // Derive physical liquid column heights (mm) from fluid displacement
+      const frac = MathUtils.clamp(this.mercuryKpa / CONFIG.PRESSURE_MAX, 0, 1);
+      this.rightHeightMm = MathUtils.lerp(CONFIG.COLUMN_MIN_MM, CONFIG.COLUMN_MAX_MM, frac);
+      this.leftHeightMm = CONFIG.COLUMN_TOTAL_MM - this.rightHeightMm;
+      this.heightDiffMm = this.rightHeightMm - this.leftHeightMm;
+
+      // Hydrostatic pressure difference: ΔP (kPa) = ρ * g * Δh / 1000 (where Δh in m = heightDiffMm / 1000)
+      this.deltaP = (this.heightDiffMm * CONFIG.SLAG_RHO * CONFIG.GRAVITY) / 1000000;
 
       // Analog Bourdon gauge needle reacts fast to raw manifold pressure
       this.dialKpa = MathUtils.lerp(this.dialKpa, truePressure, Math.min(1, dt * 14));
@@ -832,7 +871,11 @@
           mercury: 45,
           dial: 45,
           balanceTrim: 0,
+          leftHeightMm: 612.5,
+          rightHeightMm: 387.5,
+          heightDiffMm: -225,
           deltaP: -15,
+          pressureState: 'SAFE',
           targetCenter: 50,
           bandMin: 39,
           bandMax: 61,
@@ -913,7 +956,11 @@
       stateObj.pressureValues.mercury = sim.manometer.mercuryKpa;
       stateObj.pressureValues.dial = sim.manometer.dialKpa;
       stateObj.pressureValues.balanceTrim = sim.manometer.balanceTrimKpa;
+      stateObj.pressureValues.leftHeightMm = sim.manometer.leftHeightMm;
+      stateObj.pressureValues.rightHeightMm = sim.manometer.rightHeightMm;
+      stateObj.pressureValues.heightDiffMm = sim.manometer.heightDiffMm;
       stateObj.pressureValues.deltaP = sim.manometer.deltaP;
+      stateObj.pressureValues.pressureState = sim.manometer.pressureState;
       stateObj.pressureValues.targetCenter = sim.targetCenter;
       stateObj.pressureValues.bandMin = sim.targetCenter - halfBand;
       stateObj.pressureValues.bandMax = sim.targetCenter + halfBand;
@@ -1137,6 +1184,7 @@
         // Gentle idle oscillation on title screen
         this.pressure = 48 + Math.sin(this.time * 1.1) * 10;
         this.manometer.update(dt, this.pressure);
+        this.manometer.evaluatePressureState(this.pressure, this.targetCenter, this.currentBatch.bandWidth, true);
         this.player.update(dt, input, null, this.colliders, false);
         this.bellowsPower = 0.25 + 0.15 * Math.sin(this.time * 2);
         if (Math.random() < dt * 4) {
@@ -1286,13 +1334,20 @@
       // Update Molten-Slag Manometer columns (with player balance trim)
       this.manometer.update(dt, this.pressure, trimDir);
 
-      // 6. Target Band & Integrity Evaluation
+      // 6. Target Band, Pressure State (SAFE/WARNING/CRITICAL) & Integrity Evaluation
       const kpa = this.manometer.mercuryKpa;
       const halfBand = batch.bandWidth * 0.5;
       const deltaFromTarget = Math.abs(kpa - this.targetCenter);
 
       this.inZone = deltaFromTarget <= halfBand;
       this.inCore = deltaFromTarget <= halfBand * 0.35;
+
+      const pState = this.manometer.evaluatePressureState(
+        this.pressure,
+        this.targetCenter,
+        batch.bandWidth,
+        this.inZone
+      );
 
       const overpressure = Math.max(this.pressure, kpa) >= CONFIG.REDLINE_KPA;
       const underpressure = kpa <= CONFIG.STALL_KPA;
@@ -1301,26 +1356,30 @@
         const rateMult = this.inCore ? 1.85 : 1.0;
         this.smeltProgress += batch.smeltRate * rateMult * dt;
         this.score += (this.inCore ? 42 : 22) * dt;
-        this.statusLabel = this.inCore ? 'GOLDEN CORE ×2' : 'IN TARGET BAND';
+        this.statusLabel = this.inCore ? 'SAFE · CORE ×2' : 'SAFE · IN BAND';
         this.statusColor = this.inCore ? '#ffd166' : '#7ae582';
-      } else if (overpressure) {
-        const severity = (kpa - CONFIG.REDLINE_KPA) / (CONFIG.PRESSURE_MAX - CONFIG.REDLINE_KPA);
-        this.integrity -= (11 + severity * 20) * dt;
-        this.shake = Math.max(this.shake, 3 + severity * 6);
-        this.statusLabel = 'REDLINE DANGER!';
+      } else if (pState === 'CRITICAL') {
+        if (overpressure) {
+          const severity = Math.max(0, (Math.max(this.pressure, kpa) - CONFIG.REDLINE_KPA) / (CONFIG.PRESSURE_MAX - CONFIG.REDLINE_KPA));
+          this.integrity -= (11 + severity * 20) * dt;
+          this.shake = Math.max(this.shake, 3 + severity * 6);
+          this.statusLabel = 'CRITICAL · REDLINE!';
+        } else if (underpressure) {
+          this.integrity -= 6.5 * dt;
+          this.smeltProgress = Math.max(0, this.smeltProgress - 2.2 * dt);
+          this.statusLabel = 'CRITICAL · STALL!';
+        } else {
+          this.integrity -= 4.5 * dt;
+          this.statusLabel = 'CRITICAL · IMBALANCE!';
+        }
         this.statusColor = '#ff4d6d';
-      } else if (underpressure) {
-        this.integrity -= 6.5 * dt;
-        this.smeltProgress = Math.max(0, this.smeltProgress - 2.2 * dt);
-        this.statusLabel = 'PRESSURE STALL!';
-        this.statusColor = '#4cc9f0';
       } else if (activeLeaks > 0) {
         this.integrity -= activeLeaks * 1.8 * dt;
-        this.statusLabel = 'MANIFOLD LEAK';
-        this.statusColor = '#ff9f1c';
+        this.statusLabel = 'WARNING · LEAK!';
+        this.statusColor = '#ffb703';
       } else {
-        this.statusLabel = kpa > this.targetCenter ? 'VENT EXCESS' : 'STOKE BELLOWS';
-        this.statusColor = '#f4a261';
+        this.statusLabel = kpa > this.targetCenter ? 'WARNING · VENT' : 'WARNING · STOKE';
+        this.statusColor = '#ffb703';
       }
 
       // Leak damage even while in zone
@@ -1945,9 +2004,11 @@
 
     _drawWarningLights(ctx) {
       const activeLeaks = this.sim.leaks.some((l) => l.active);
-      const redline = this.sim.manometer.mercuryKpa >= CONFIG.REDLINE_KPA;
+      const pState = this.sim.manometer.pressureState;
       const lowHull = this.sim.integrity < 30;
-      const alertMode = redline || lowHull || activeLeaks;
+      const isCritical = pState === 'CRITICAL' || lowHull;
+      const isWarning = !isCritical && (pState === 'WARNING' || activeLeaks);
+      const alertMode = isCritical || isWarning;
 
       const beacons = [
         { x: 453, y: 108 },
@@ -1957,17 +2018,17 @@
 
       for (let i = 0; i < beacons.length; i++) {
         const b = beacons[i];
-        const phase = this.sim.time * (alertMode ? 11 : 2.6) + i * 1.4;
+        const phase = this.sim.time * (isCritical ? 13 : isWarning ? 6 : 2.4) + i * 1.4;
         const pulse = 0.45 + 0.55 * Math.max(0, Math.sin(phase));
-        const color = redline || lowHull ? '255, 56, 86' : activeLeaks ? '255, 145, 0' : '245, 178, 54';
+        const color = isCritical ? '255, 56, 86' : isWarning ? '255, 175, 24' : '122, 229, 130';
 
         // Volumetric warning glow cone
-        const cone = ctx.createRadialGradient(b.x, b.y, 2, b.x, b.y, alertMode ? 68 : 34);
+        const cone = ctx.createRadialGradient(b.x, b.y, 2, b.x, b.y, isCritical ? 72 : isWarning ? 50 : 30);
         cone.addColorStop(0, `rgba(${color}, ${0.72 * pulse})`);
         cone.addColorStop(1, `rgba(${color}, 0)`);
         ctx.fillStyle = cone;
         ctx.beginPath();
-        ctx.arc(b.x, b.y, alertMode ? 68 : 34, 0, Math.PI * 2);
+        ctx.arc(b.x, b.y, alertMode ? 64 : 30, 0, Math.PI * 2);
         ctx.fill();
 
         // Beacon housing & glass dome
@@ -2370,14 +2431,26 @@
       const boardW = 482;
       const boardH = 570;
 
-      // Cast-iron & brass gauge backing plate
+      const pState = this.sim.manometer.pressureState;
+      const stateColor =
+        pState === 'CRITICAL'
+          ? '#ff4d6d'
+          : pState === 'WARNING'
+            ? '#ffb703'
+            : '#7ae582';
+
+      // Cast-iron & brass gauge backing plate (border responds to SAFE / WARNING / CRITICAL)
       const boardGrad = ctx.createLinearGradient(boardX, boardY, boardX, boardY + boardH);
       boardGrad.addColorStop(0, '#1f2530');
       boardGrad.addColorStop(1, '#141820');
       ctx.fillStyle = boardGrad;
       this._roundRect(ctx, boardX, boardY, boardW, boardH, 14);
       ctx.fill();
-      ctx.strokeStyle = '#a3773c';
+      ctx.strokeStyle = pState === 'CRITICAL'
+        ? (Math.sin(this.sim.time * 14) > 0 ? '#ff4d6d' : '#8a2334')
+        : pState === 'WARNING'
+          ? '#c78a26'
+          : '#a3773c';
       ctx.lineWidth = 3;
       ctx.stroke();
 
@@ -2409,21 +2482,30 @@
       const uBendCenterX = (leftX + rightX) * 0.5;
       const uBendRadius = (rightX - leftX) * 0.5;
 
-      // Map 0..120 kPa -> vertical Y along limbs
-      // Higher pressure pushes left limb DOWN and right limb UP!
+      // Map physical column heights (50..950 mm) & kPa -> vertical Y along limbs
       const kpa = this.sim.manometer.mercuryKpa;
+      const leftHeightMm = this.sim.manometer.leftHeightMm;
+      const rightHeightMm = this.sim.manometer.rightHeightMm;
+      const heightDiffMm = this.sim.manometer.heightDiffMm;
       const deltaP = this.sim.manometer.deltaP;
       const trimKpa = this.sim.manometer.balanceTrimKpa;
       const slosh = this.sim.manometer.sloshWave;
+
       const kpaToY = (val) => {
         const t = MathUtils.clamp(val / CONFIG.PRESSURE_MAX, 0, 1);
         return MathUtils.lerp(tubeBottomY - 12, tubeTopY + 18, t);
       };
+      const heightToY = (mm) => {
+        const t = MathUtils.clamp(
+          (mm - CONFIG.COLUMN_MIN_MM) / (CONFIG.COLUMN_MAX_MM - CONFIG.COLUMN_MIN_MM),
+          0,
+          1
+        );
+        return MathUtils.lerp(tubeBottomY - 12, tubeTopY + 18, t);
+      };
 
-      const rightSurfaceY = kpaToY(kpa) + slosh;
-      // Conservation of molten-slag volume: left shifts opposite from neutral midpoint
-      const midY = (tubeTopY + 18 + tubeBottomY - 12) * 0.5;
-      const leftSurfaceY = MathUtils.clamp(2 * midY - rightSurfaceY, tubeTopY + 18, tubeBottomY - 6);
+      const rightSurfaceY = MathUtils.clamp(heightToY(rightHeightMm) + slosh, tubeTopY + 14, tubeBottomY - 6);
+      const leftSurfaceY = MathUtils.clamp(heightToY(leftHeightMm) - slosh, tubeTopY + 14, tubeBottomY - 6);
 
       // Connecting brass pressure-feed pipe from manifold (x=760, y=274) into top of Left Column
       ctx.strokeStyle = '#9c6e3b';
@@ -2641,13 +2723,13 @@
       ctx.stroke();
       ctx.setLineDash([]);
 
-      const diffColor = this.sim.inCore
-        ? '#ffd166'
-        : this.sim.inZone
-          ? '#7ae582'
-          : kpa >= CONFIG.REDLINE_KPA
-            ? '#ff4d6d'
-            : '#ff9f1c';
+      const diffColor = pState === 'CRITICAL'
+        ? '#ff4d6d'
+        : pState === 'WARNING'
+          ? '#ffb703'
+          : this.sim.inCore
+            ? '#ffd166'
+            : '#7ae582';
 
       if (Math.abs(leftSurfaceY - rightSurfaceY) > 6) {
         ctx.strokeStyle = diffColor;
@@ -2700,25 +2782,86 @@
       ctx.closePath();
       ctx.fill();
 
-      // RIGHT-SIDE INTERACTIVE LIQUID BALANCE TRIM & ΔP PANEL (x=1124..1224)
+      // 3-LAMP INDUSTRIAL PRESSURE STATE TOWER (SAFE / WARNING / CRITICAL) on left of Manometer Board
       ctx.fillStyle = '#11151d';
-      this._roundRect(ctx, 1122, 160, 104, 120, 8);
+      this._roundRect(ctx, 770, 316, 40, 146, 7);
       ctx.fill();
       ctx.strokeStyle = '#534530';
       ctx.lineWidth = 1.5;
       ctx.stroke();
 
-      ctx.textAlign = 'center';
-      ctx.fillStyle = '#9aa5b4';
+      const lamps = [
+        { state: 'CRITICAL', y: 342, rgb: '255, 77, 109', tag: 'CRIT' },
+        { state: 'WARNING', y: 384, rgb: '255, 183, 3', tag: 'WARN' },
+        { state: 'SAFE', y: 426, rgb: '122, 229, 130', tag: 'SAFE' },
+      ];
+      for (const lamp of lamps) {
+        const lit = pState === lamp.state;
+        const pulse = lit && lamp.state === 'CRITICAL'
+          ? 0.55 + 0.45 * Math.sin(this.sim.time * 16)
+          : lit ? 1 : 0.14;
+        if (lit) {
+          const halo = ctx.createRadialGradient(790, lamp.y, 2, 790, lamp.y, 22);
+          halo.addColorStop(0, `rgba(${lamp.rgb}, ${0.65 * pulse})`);
+          halo.addColorStop(1, `rgba(${lamp.rgb}, 0)`);
+          ctx.fillStyle = halo;
+          ctx.beginPath();
+          ctx.arc(790, lamp.y, 22, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.fillStyle = `rgba(${lamp.rgb}, ${pulse})`;
+        ctx.beginPath();
+        ctx.arc(790, lamp.y, 9, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#0a0d12';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+
+        ctx.fillStyle = lit ? '#ffffff' : '#6c7789';
+        ctx.font = 'bold 8px Consolas, monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(lamp.tag, 790, lamp.y + 18);
+      }
+
+      // Column height readouts (mm) cleanly outside each lower column shoulder
+      ctx.fillStyle = '#0d1117';
+      this._roundRect(ctx, 768, 488, 52, 20, 4);
+      ctx.fill();
+      this._roundRect(ctx, 1030, 488, 54, 20, 4);
+      ctx.fill();
+      ctx.strokeStyle = '#534530';
+      ctx.lineWidth = 1;
+      this._roundRect(ctx, 768, 488, 52, 20, 4);
+      ctx.stroke();
+      this._roundRect(ctx, 1030, 488, 54, 20, 4);
+      ctx.stroke();
+
+      ctx.fillStyle = '#e6c27a';
       ctx.font = 'bold 10px Consolas, monospace';
-      ctx.fillText('PRESSURE DIFF', 1174, 178);
+      ctx.textAlign = 'center';
+      ctx.fillText(`L:${Math.round(leftHeightMm)}`, 794, 502);
+      ctx.fillText(`R:${Math.round(rightHeightMm)}`, 1057, 502);
+
+      // RIGHT-SIDE INTERACTIVE LIQUID BALANCE TRIM & ΔP PANEL (x=1124..1224)
+      ctx.fillStyle = '#11151d';
+      this._roundRect(ctx, 1122, 160, 104, 124, 8);
+      ctx.fill();
+      ctx.strokeStyle = stateColor;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      ctx.textAlign = 'center';
+      ctx.fillStyle = stateColor;
+      ctx.font = 'bold 10px Consolas, monospace';
+      ctx.fillText(`STATE: ${pState}`, 1174, 177);
 
       ctx.fillStyle = diffColor;
       ctx.font = 'bold 17px Consolas, monospace';
-      ctx.fillText(`${signStr}${deltaP.toFixed(1)}`, 1174, 202);
+      ctx.fillText(`${signStr}${deltaP.toFixed(1)} kPa`, 1174, 200);
       ctx.fillStyle = '#a7b4c4';
       ctx.font = '10px Consolas, monospace';
-      ctx.fillText('kPa (L vs R)', 1174, 217);
+      const hSign = heightDiffMm >= 0 ? '+' : '';
+      ctx.fillText(`Δh ${hSign}${Math.round(heightDiffMm)}mm`, 1174, 216);
 
       // Bidirectional ΔP visual bar inside meter
       ctx.fillStyle = '#090c10';
