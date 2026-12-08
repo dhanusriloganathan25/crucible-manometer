@@ -134,13 +134,30 @@ body {
 }
 
 .hud-pill,
-.hud-chip {
+.hud-chip,
+.hud-btn {
   padding: 2px 7px;
   border-radius: 4px;
   background: #10151e;
   border: 1px solid #354154;
   color: var(--text-light);
   font-weight: 700;
+}
+
+.hud-btn {
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 11px;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: filter 120ms ease, transform 80ms ease;
+}
+
+.hud-btn:hover {
+  filter: brightness(1.18);
+}
+
+.hud-btn:active {
+  transform: scale(0.96);
 }
 
 .hud-progress-track {

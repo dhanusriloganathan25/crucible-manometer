@@ -302,14 +302,20 @@
     constructor() {
       this.ctx = null;
       this.muted = false;
+      this.masterGain = null;
       this.steamGain = null;
       this.rumbleGain = null;
+      this.ambienceGain = null;
+      this.conveyorGain = null;
+      this.noiseBuffer = null;
       this.initialized = false;
+      this.unlockedByUser = false;
       this._alarmCooldown = 0;
     }
 
     unlock() {
       if (this.initialized) {
+        this.unlockedByUser = true;
         if (this.ctx && this.ctx.state === 'suspended') {
           this.ctx.resume().catch(() => {});
         }
@@ -322,6 +328,7 @@
         this.ctx = new AudioCtx();
         this._setupContinuousNodes();
         this.initialized = true;
+        this.unlockedByUser = true;
       } catch (_) {
         this.ctx = null;
       }
@@ -330,21 +337,26 @@
     _setupContinuousNodes() {
       if (!this.ctx) return;
 
-      // White noise buffer for steam hiss
+      this.masterGain = this.ctx.createGain();
+      this.masterGain.gain.value = this.muted ? 0 : 0.9;
+      this.masterGain.connect(this.ctx.destination);
+
+      // Shared white noise buffer for steam vents, bellows air rush & blowout hiss
       const bufferSize = this.ctx.sampleRate * 1.5;
-      const noiseBuffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
-      const output = noiseBuffer.getChannelData(0);
+      this.noiseBuffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
+      const output = this.noiseBuffer.getChannelData(0);
       for (let i = 0; i < bufferSize; i++) {
         output[i] = Math.random() * 2 - 1;
       }
 
+      // 1. Steam / Relief Vent Hiss
       const noiseSource = this.ctx.createBufferSource();
-      noiseSource.buffer = noiseBuffer;
+      noiseSource.buffer = this.noiseBuffer;
       noiseSource.loop = true;
 
       const bandpass = this.ctx.createBiquadFilter();
       bandpass.type = 'bandpass';
-      bandpass.frequency.value = 2600;
+      bandpass.frequency.value = 2500;
       bandpass.Q.value = 1.2;
 
       this.steamGain = this.ctx.createGain();
@@ -352,46 +364,106 @@
 
       noiseSource.connect(bandpass);
       bandpass.connect(this.steamGain);
-      this.steamGain.connect(this.ctx.destination);
+      this.steamGain.connect(this.masterGain);
       noiseSource.start();
 
-      // Low furnace rumble
-      const osc = this.ctx.createOscillator();
-      osc.type = 'triangle';
-      osc.frequency.value = 54;
+      // 2. Furnace Hearth Rumble (54Hz + 81Hz lowpass)
+      const oscA = this.ctx.createOscillator();
+      oscA.type = 'triangle';
+      oscA.frequency.value = 54;
+      const oscB = this.ctx.createOscillator();
+      oscB.type = 'sawtooth';
+      oscB.frequency.value = 81;
 
       const lowpass = this.ctx.createBiquadFilter();
       lowpass.type = 'lowpass';
-      lowpass.frequency.value = 140;
+      lowpass.frequency.value = 145;
 
       this.rumbleGain = this.ctx.createGain();
       this.rumbleGain.gain.value = 0;
 
-      osc.connect(lowpass);
+      oscA.connect(lowpass);
+      oscB.connect(lowpass);
       lowpass.connect(this.rumbleGain);
-      this.rumbleGain.connect(this.ctx.destination);
-      osc.start();
+      this.rumbleGain.connect(this.masterGain);
+      oscA.start();
+      oscB.start();
+
+      // 3. Background Industrial Workshop Ambience (modulated drone)
+      const droneA = this.ctx.createOscillator();
+      droneA.type = 'triangle';
+      droneA.frequency.value = 39;
+      const droneB = this.ctx.createOscillator();
+      droneB.type = 'sine';
+      droneB.frequency.value = 58.5;
+
+      const droneFilter = this.ctx.createBiquadFilter();
+      droneFilter.type = 'lowpass';
+      droneFilter.frequency.value = 120;
+
+      const lfo = this.ctx.createOscillator();
+      lfo.type = 'sine';
+      lfo.frequency.value = 0.18;
+      const lfoDepth = this.ctx.createGain();
+      lfoDepth.gain.value = 32;
+      lfo.connect(lfoDepth);
+      lfoDepth.connect(droneFilter.frequency);
+
+      this.ambienceGain = this.ctx.createGain();
+      this.ambienceGain.gain.value = 0;
+
+      droneA.connect(droneFilter);
+      droneB.connect(droneFilter);
+      droneFilter.connect(this.ambienceGain);
+      this.ambienceGain.connect(this.masterGain);
+      droneA.start();
+      droneB.start();
+      lfo.start();
+
+      // 4. Conveyor Motor Drive Hum
+      const convOsc = this.ctx.createOscillator();
+      convOsc.type = 'triangle';
+      convOsc.frequency.value = 108;
+      const convFilter = this.ctx.createBiquadFilter();
+      convFilter.type = 'lowpass';
+      convFilter.frequency.value = 210;
+
+      this.conveyorGain = this.ctx.createGain();
+      this.conveyorGain.gain.value = 0;
+
+      convOsc.connect(convFilter);
+      convFilter.connect(this.conveyorGain);
+      this.conveyorGain.connect(this.masterGain);
+      convOsc.start();
     }
 
     toggleMute() {
       this.muted = !this.muted;
+      if (this.masterGain && this.ctx) {
+        this.masterGain.gain.setTargetAtTime(this.muted ? 0 : 0.9, this.ctx.currentTime, 0.03);
+      }
       if (this.muted) {
-        this.setContinuous(0, 0);
+        this.setContinuous(0, 0, 0, 0);
       }
       return this.muted;
     }
 
-    setContinuous(steamLevel, rumbleLevel) {
-      if (!this.ctx || !this.steamGain || !this.rumbleGain) return;
+    setContinuous(steamLevel, rumbleLevel, ambienceLevel = 0, conveyorLevel = 0) {
+      if (!this.ctx || !this.unlockedByUser || !this.steamGain || !this.rumbleGain) return;
       const now = this.ctx.currentTime;
-      const s = this.muted ? 0 : MathUtils.clamp(steamLevel, 0, 1) * 0.14;
-      const r = this.muted ? 0 : MathUtils.clamp(rumbleLevel, 0, 1) * 0.12;
+      const active = !this.muted;
+      const s = active ? MathUtils.clamp(steamLevel, 0, 1) * 0.14 : 0;
+      const r = active ? MathUtils.clamp(rumbleLevel, 0, 1) * 0.11 : 0;
+      const a = active ? MathUtils.clamp(ambienceLevel, 0, 1) * 0.06 : 0;
+      const c = active ? MathUtils.clamp(conveyorLevel, 0, 1) * 0.028 : 0;
       this.steamGain.gain.setTargetAtTime(s, now, 0.05);
       this.rumbleGain.gain.setTargetAtTime(r, now, 0.08);
+      if (this.ambienceGain) this.ambienceGain.gain.setTargetAtTime(a, now, 0.15);
+      if (this.conveyorGain) this.conveyorGain.gain.setTargetAtTime(c, now, 0.08);
     }
 
     playTone(freq, duration, type = 'sine', volume = 0.12, slideTo = null) {
-      if (this.muted || !this.ctx) return;
+      if (this.muted || !this.ctx || !this.unlockedByUser) return;
       const now = this.ctx.currentTime;
       const osc = this.ctx.createOscillator();
       const gain = this.ctx.createGain();
@@ -403,14 +475,61 @@
       gain.gain.setValueAtTime(volume, now);
       gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
       osc.connect(gain);
-      gain.connect(this.ctx.destination);
+      gain.connect(this.masterGain || this.ctx.destination);
       osc.start(now);
       osc.stop(now + duration);
     }
 
+    _playNoiseBurst(duration, centerFreq, q = 1.4, volume = 0.08, sweepTo = null) {
+      if (this.muted || !this.ctx || !this.unlockedByUser || !this.noiseBuffer) return;
+      const now = this.ctx.currentTime;
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.noiseBuffer;
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(centerFreq, now);
+      if (sweepTo !== null) {
+        filter.frequency.exponentialRampToValueAtTime(Math.max(60, sweepTo), now + duration);
+      }
+      filter.Q.value = q;
+      const gain = this.ctx.createGain();
+      gain.gain.setValueAtTime(volume, now);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+      src.connect(filter);
+      filter.connect(gain);
+      gain.connect(this.masterGain || this.ctx.destination);
+      src.start(now);
+      src.stop(now + duration);
+    }
+
     playClang() {
-      this.playTone(420, 0.11, 'triangle', 0.16, 180);
-      this.playTone(910, 0.08, 'sine', 0.08, 620);
+      this.playTone(420, 0.11, 'triangle', 0.15, 180);
+      this.playTone(910, 0.08, 'sine', 0.07, 620);
+    }
+
+    playBellowsBlast() {
+      this._playNoiseBurst(0.22, 320, 0.9, 0.09, 680);
+      this.playTone(96, 0.18, 'triangle', 0.1, 145);
+    }
+
+    playManometerActivate(stepMod = 1, siphonOn = false) {
+      const pitch = stepMod === 0 ? 493.88 : stepMod === 1 ? 392.0 : 440.0;
+      this._playNoiseBurst(0.14, 520, 1.8, 0.055, siphonOn ? 1280 : 920);
+      this.playTone(pitch, 0.11, 'triangle', 0.1, pitch * 1.12);
+    }
+
+    playConveyorReverse(dir = -1) {
+      this.playTone(dir < 0 ? 280 : 210, 0.18, 'sawtooth', 0.11, dir < 0 ? 125 : 290);
+      this.playTone(540, 0.12, 'triangle', 0.08, 420);
+    }
+
+    playBeltTick(reversed = false) {
+      this.playTone(reversed ? 195 : 240, 0.025, 'triangle', 0.024, reversed ? 140 : 180);
+    }
+
+    playEqualizedLock() {
+      this.playTone(587.33, 0.16, 'sine', 0.12);
+      setTimeout(() => this.playTone(880.0, 0.24, 'triangle', 0.12), 70);
     }
 
     playReagentDrop(isPositive) {
@@ -422,25 +541,35 @@
     }
 
     playLeakBurst() {
-      this.playTone(150, 0.18, 'sawtooth', 0.15, 70);
+      this._playNoiseBurst(0.2, 2200, 1.4, 0.1, 900);
+      this.playTone(150, 0.18, 'sawtooth', 0.14, 70);
     }
 
-    playBatchComplete() {
-      this.playTone(523.25, 0.18, 'triangle', 0.14);
-      setTimeout(() => this.playTone(659.25, 0.18, 'triangle', 0.14), 90);
-      setTimeout(() => this.playTone(783.99, 0.34, 'triangle', 0.16), 180);
+    playBatchComplete(isVictory = false) {
+      this.playTone(523.25, 0.18, 'triangle', 0.13);
+      setTimeout(() => this.playTone(659.25, 0.18, 'triangle', 0.13), 90);
+      setTimeout(() => this.playTone(783.99, 0.24, 'triangle', 0.14), 180);
+      setTimeout(() => this.playTone(1046.5, 0.36, 'triangle', 0.15), 270);
+      if (isVictory) {
+        setTimeout(() => this.playTone(1318.51, 0.55, 'sine', 0.14), 380);
+      }
     }
 
     playGameOver() {
-      this.playTone(190, 0.45, 'sawtooth', 0.18, 52);
-      setTimeout(() => this.playTone(110, 0.55, 'square', 0.12, 38), 140);
+      this._playNoiseBurst(0.85, 1800, 1.0, 0.12, 320);
+      this.playTone(190, 0.45, 'sawtooth', 0.16, 52);
+      setTimeout(() => this.playTone(110, 0.55, 'square', 0.11, 38), 140);
     }
 
-    tickAlarm(dt, inDanger) {
+    tickAlarm(dt, mode = 'NONE') {
       this._alarmCooldown = Math.max(0, this._alarmCooldown - dt);
-      if (inDanger && this._alarmCooldown <= 0) {
-        this.playTone(860, 0.07, 'square', 0.06, 780);
-        this._alarmCooldown = 0.45;
+      if (this._alarmCooldown > 0) return;
+      if (mode === 'CRITICAL' || mode === true) {
+        this.playTone(880, 0.075, 'square', 0.06, 760);
+        this._alarmCooldown = 0.42;
+      } else if (mode === 'WARNING') {
+        this.playTone(620, 0.07, 'triangle', 0.045, 580);
+        this._alarmCooldown = 0.92;
       }
     }
   }
@@ -607,6 +736,10 @@
       window.addEventListener('blur', () => {
         this.keys.clear();
         this.pointer.down = false;
+      });
+
+      window.addEventListener('pointerdown', () => {
+        this.sound.unlock();
       });
 
       this.canvas.addEventListener('pointerdown', (e) => {
@@ -1526,6 +1659,11 @@
         this.gameState.activationCount[type] += 1;
         this.gameState.activationCount.total += 1;
 
+        if (type === 'manometer') {
+          const stepMod = this.gameState.activationCount.manometer % 3;
+          this.sound.playManometerActivate(stepMod, this.tankNetwork.siphonMode);
+        }
+
         if (
           type === 'manometer' &&
           this.gameState.activationCount.manometer % 3 === 0
@@ -1533,7 +1671,7 @@
           this.conveyorDirection *= -1;
           this.gameState.activationCount.conveyorReversals += 1;
           this.conveyorReversalFlash = 1.6;
-          this.sound.playClang();
+          this.sound.playConveyorReverse(this.conveyorDirection);
           const dirTag = this.conveyorDirection > 0 ? 'FWD >>' : 'REV <<';
           this.particles.spawnSpark(140, 140, '#4cc9f0', 10);
           this.particles.spawnSpark(604, 432, '#4cc9f0', 10);
@@ -1720,7 +1858,6 @@
       }
       const tap = this.tankNetwork.cycleAuxTap();
       this._recordActivation('manometer');
-      this.sound.playClang();
       this.particles.spawnText(1079, 152, `TAP ${tap.short}`, '#4cc9f0');
     }
 
@@ -1732,7 +1869,6 @@
       }
       const on = this.tankNetwork.toggleSiphonMode();
       this._recordActivation('manometer');
-      this.sound.playClang();
       this.particles.spawnText(1079, 444, on ? 'SIPHON BRIDGE ON' : 'DIRECT PUMP', on ? '#7ae582' : '#ffd166');
     }
 
@@ -1741,9 +1877,10 @@
       const hadTrim = Math.abs(this.manometer.balanceTrimKpa) >= 0.5;
       this.manometer.zeroTrim();
       this.tankNetwork.onMechanismImpulse('zeroTrim', 0);
-      this.sound.playClang();
       if (hadTrim) {
         this._recordActivation('manometer');
+      } else {
+        this.sound.playClang();
       }
       return hadTrim;
     }
@@ -1801,7 +1938,7 @@
     togglePause() {
       if (this.state === 'PLAYING') {
         this.state = 'PAUSED';
-        this.sound.setContinuous(0, 0);
+        this.sound.setContinuous(0, 0, 0, 0);
       } else if (this.state === 'PAUSED') {
         this.state = 'PLAYING';
       }
@@ -1884,14 +2021,14 @@
         this.upperConveyorOffset += 36 * dt;
         this.lowerConveyorOffset += 28 * dt;
         this.particles.update(dt);
-        this.sound.setContinuous(0, 0);
+        this.sound.setContinuous(0.05, 0.14, 0.4, 0.25);
         this.updateState(dt);
         return;
       }
 
       if (this.state !== 'PLAYING') {
         this.particles.update(dt);
-        this.sound.setContinuous(0, 0);
+        this.sound.setContinuous(0, 0, 0, 0);
         this.updateState(dt);
         return;
       }
@@ -1927,7 +2064,12 @@
       const upperSpeed = (36 + Math.min(20, this.batchesCompleted * 3)) * finalSpeedMult;
       const lowerSpeed = (this.batchBannerTimer > 0 ? 54 : 28) * finalSpeedMult;
       this.upperConveyorOffset += this.conveyorDirection * upperSpeed * dt;
+      const prevBeltTick = Math.floor(this.lowerConveyorOffset / 48);
       this.lowerConveyorOffset += this.conveyorDirection * lowerSpeed * dt;
+      const nextBeltTick = Math.floor(this.lowerConveyorOffset / 48);
+      if (nextBeltTick !== prevBeltTick) {
+        this.sound.playBeltTick(this.conveyorDirection < 0);
+      }
       this.conveyorReversalFlash = Math.max(0, this.conveyorReversalFlash - dt);
 
       const cartStep = this.conveyorDirection * lowerSpeed * 1.45 * dt;
@@ -1993,6 +2135,7 @@
 
       if (holdingBellows && !this._wasHoldingBellows) {
         this._recordActivation('bellows');
+        this.sound.playBellowsBlast();
       }
       if (holdingVent && !this._wasHoldingVent) {
         this._recordActivation('vent');
@@ -2269,6 +2412,7 @@
 
       if (this.puzzleReady && !this._wasPuzzleReady) {
         this.balancePulseTimer = 0.95;
+        this.sound.playEqualizedLock();
         this.particles.spawnSpark(974, 310, '#7ae582', 12);
         this.particles.spawnSpark(300, 344, '#ffd166', 10);
         this.particles.spawnText(904, 152, 'BALANCED LOCK!', '#7ae582');
@@ -2389,12 +2533,21 @@
       this.shake = Math.max(0, this.shake - 18 * dt);
       this.batchBannerTimer = Math.max(0, this.batchBannerTimer - dt);
 
-      // Audio loops & danger alarm
+      // Audio loops & tiered pressure danger alarms
+      const furnaceHeat = MathUtils.clamp((this.temperature - 550) / 500, 0.18, 0.85);
       this.sound.setContinuous(
         Math.max(this.ventOpen * 0.95, activeLeaks * 0.45, risk * 0.55),
-        0.2 + this.bellowsPower * 0.8
+        Math.max(furnaceHeat * 0.45, 0.25 + this.bellowsPower * 0.75),
+        0.8,
+        this.batchIndex >= 2 ? 0.85 : 0.6
       );
-      this.sound.tickAlarm(dt, overpressure || this.integrity < 25 || risk > 0.1);
+      const alarmMode =
+        overpressure || this.integrity < 25 || risk > 0.1 || anyTankCritical
+          ? 'CRITICAL'
+          : pState === 'WARNING' || activeLeaks > 0
+            ? 'WARNING'
+            : 'NONE';
+      this.sound.tickAlarm(dt, alarmMode);
 
       // 8. Batch Completion & Final Level Victory Trigger
       if (this.smeltProgress >= 100) {
@@ -2407,8 +2560,8 @@
             this.bestScore = Math.floor(this.score);
           }
           this._saveBestScore();
-          this.sound.setContinuous(0, 0);
-          this.sound.playBatchComplete();
+          this.sound.setContinuous(0, 0, 0, 0);
+          this.sound.playBatchComplete(true);
           this.particles.spawnSpark(300, 360, '#ffd166', 32);
           this.particles.spawnText(300, 295, 'FINAL CORE MASTERED +1500!', '#ffd166');
           this.state = 'VICTORY';
@@ -2466,7 +2619,7 @@
         this.state = 'GAME_OVER';
         this.shake = 12;
         this._saveBestScore();
-        this.sound.setContinuous(0, 0);
+        this.sound.setContinuous(0, 0, 0, 0);
         this.sound.playGameOver();
       }
 
@@ -5771,6 +5924,7 @@
         convShuttle: document.getElementById('hud-conv-shuttle'),
         slagCd: document.getElementById('hud-slag-cd'),
         slagCrust: document.getElementById('hud-slag-crust'),
+        soundBtn: document.getElementById('hud-sound-btn'),
       };
     }
 
@@ -5900,6 +6054,16 @@
         this._setClass('slagCd', 'hud-pill');
       }
       this._setText('slagCrust', `CRUSTS ${cool.activeCrustCount}`);
+      if (this.el.soundBtn && sim.sound) {
+        const muted = sim.sound.muted;
+        this._setText('soundBtn', muted ? '🔇 MUTED' : '🔊 ON');
+        this._setClass('soundBtn', muted ? 'hud-btn state-crit' : 'hud-btn state-safe');
+        const pressedStr = muted ? 'false' : 'true';
+        if (this.cache.get('a:sound') !== pressedStr) {
+          this.el.soundBtn.setAttribute('aria-pressed', pressedStr);
+          this.cache.set('a:sound', pressedStr);
+        }
+      }
     }
   }
 
@@ -5929,6 +6093,13 @@
       if (typeof ResizeObserver === 'function' && this.stageEl) {
         this._stageObserver = new ResizeObserver(this._resize);
         this._stageObserver.observe(this.stageEl);
+      }
+      if (this.hud.el.soundBtn) {
+        this.hud.el.soundBtn.addEventListener('click', () => {
+          this.sound.unlock();
+          this.sound.toggleMute();
+          this.hud.sync(this.sim);
+        });
       }
       document.addEventListener('visibilitychange', () => {
         if (!document.hidden) {
@@ -5973,7 +6144,9 @@
         this.input.consumeKeyPress('KeyM') ||
         (clicked && MathUtils.pointInRect(px, py, CONFIG.CONTROLS.mute))
       ) {
+        this.sound.unlock();
         this.sound.toggleMute();
+        this.hud.sync(this.sim);
         return;
       }
 
