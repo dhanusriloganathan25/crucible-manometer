@@ -31,7 +31,9 @@
     COLUMN_MIN_MM: 50,
     COLUMN_MAX_MM: 950,
 
-    // Interconnected industrial pressure tank specifications
+    // Interconnected industrial pressure tank specifications & blowout timing
+    BLOWOUT_THRESHOLD_SEC: 5.5,
+    BLOWOUT_RECOVERY_RATE: 1.6,
     TANKS: {
       blastTank: { label: 'BLAST-01', initial: 56, safeMin: 35, safeMax: 85 },
       condenserN2: { label: 'N2-COND', initial: 58, safeMin: 40, safeMax: 82 },
@@ -128,6 +130,8 @@
       trimUp: { x: 1124, y: 294, w: 100, h: 48 },
       trimDown: { x: 1124, y: 456, w: 100, h: 48 },
       trimZero: { x: 1124, y: 514, w: 100, h: 32 },
+      retryLevel: { x: 400, y: 422, w: 230, h: 46 },
+      newRun: { x: 650, y: 422, w: 230, h: 46 },
       mute: { x: 1214, y: 20, w: 46, h: 36 },
       pause: { x: 1158, y: 20, w: 46, h: 36 },
     },
@@ -894,6 +898,9 @@
         pressure: spec.initial,
         safeMin: spec.safeMin,
         safeMax: spec.safeMax,
+        criticalHigh: spec.safeMax + 10,
+        criticalTimer: 0,
+        blowoutRisk: 0,
         state: 'SAFE',
         active: false,
       };
@@ -911,6 +918,9 @@
       this.tankSpread = 0;
       this.allSafe = true;
       this.manometerCouplingKpa = 0;
+      this.criticalTank = null;
+      this.maxBlowoutRisk = 0;
+      this.blowoutTriggered = null;
       this.initForLevel(levelIndex);
     }
 
@@ -925,6 +935,13 @@
       this.tanks.condenserHg.pressure = MathUtils.clamp(base.condenserHg + swing * 0.5, 12, 108);
       this.tanks.reserveTank.pressure = MathUtils.clamp(base.reserveTank - swing * 0.5, 12, 108);
 
+      for (const tank of Object.values(this.tanks)) {
+        tank.criticalTimer = 0;
+        tank.blowoutRisk = 0;
+      }
+      this.criticalTank = null;
+      this.maxBlowoutRisk = 0;
+      this.blowoutTriggered = null;
       this.valves.v1 = false;
       this.valves.v2 = false;
       this.valves.v3 = false;
@@ -1041,10 +1058,30 @@
       condenserHg.active = this.valves.v2 || this.valves.v3 || trimDir > 0;
       reserveTank.active = this.valves.v3 || ventOpen > 0.15;
 
-      // 3. Clamp, classify each tank, and compute spread/safety metrics
+      // 3. Clamp, classify each tank, update critical blowout timers & recovery
+      let worstTank = null;
+      let worstRisk = 0;
+      this.blowoutTriggered = null;
+
       for (const tank of Object.values(this.tanks)) {
         tank.pressure = MathUtils.clamp(tank.pressure, 5, 118);
+        if (tank.pressure > tank.criticalHigh) {
+          tank.criticalTimer += dt;
+        } else {
+          // Fair recovery when pressure drops back below critical ceiling
+          tank.criticalTimer = Math.max(0, tank.criticalTimer - dt * CONFIG.BLOWOUT_RECOVERY_RATE);
+        }
+        tank.blowoutRisk = MathUtils.clamp(tank.criticalTimer / CONFIG.BLOWOUT_THRESHOLD_SEC, 0, 1);
+        if (tank.blowoutRisk > worstRisk) {
+          worstRisk = tank.blowoutRisk;
+          worstTank = tank;
+        }
+        if (tank.criticalTimer >= CONFIG.BLOWOUT_THRESHOLD_SEC && !this.blowoutTriggered) {
+          this.blowoutTriggered = tank;
+        }
       }
+      this.criticalTank = worstRisk > 0 ? worstTank : null;
+      this.maxBlowoutRisk = worstRisk;
       this._recomputeMetrics();
 
       // 4. Net tank-network pressure feedback into the U-Tube Manometer
@@ -1180,6 +1217,9 @@
         dst.pressure = src.pressure;
         dst.safeMin = src.safeMin;
         dst.safeMax = src.safeMax;
+        dst.criticalHigh = src.criticalHigh;
+        dst.criticalTimer = src.criticalTimer;
+        dst.blowoutRisk = src.blowoutRisk;
         dst.state = src.state;
         dst.active = src.active;
       }
@@ -1324,12 +1364,43 @@
       this.batchBannerText = '';
       this.statusLabel = 'STABLE';
       this.statusColor = '#7ae582';
+      this.failureReason = '';
+      this.blowoutTank = null;
 
       this.manometer.reset();
       this.tankNetwork.reset(0);
       this.player.reset();
       this.particles.clear();
       this.resetState(this.state);
+    }
+
+    restartLevel() {
+      this.integrity = 100;
+      this.smeltProgress = 0;
+      this.pressure = 46;
+      this.temperature = 680;
+      this.bellowsPower = 0;
+      this.ventOpen = 0;
+      this.shake = 0;
+      this._activeTrimDir = 0;
+      this.impulsePressure = 0;
+      this.impulseTimer = 0;
+      this.fallingReagent = null;
+      this.reagentTimer = 3.2;
+      this.failureReason = '';
+      this.blowoutTank = null;
+      for (const leak of this.leaks) {
+        leak.active = false;
+        leak.age = 0;
+      }
+      this.leakSpawnCooldown = 8;
+      this.manometer.reset();
+      this.tankNetwork.initForLevel(this.batchIndex);
+      this.player.reset();
+      this.particles.clear();
+      this.resetState('PLAYING');
+      this.sound.playClang();
+      this.particles.spawnText(300, 310, `LEVEL ${this.batchesCompleted + 1} RESET`, '#ffd166');
     }
 
     toggleValve(valveId) {
@@ -1688,15 +1759,31 @@
         );
       }
 
+      // 7.5 Critical Tank Blowout Warning Effects (non-graphic steam relief, shake & alarm)
+      const critTank = this.tankNetwork.criticalTank;
+      const risk = this.tankNetwork.maxBlowoutRisk;
+      if (critTank && risk > 0) {
+        this.shake = Math.max(this.shake, 1.5 + risk * 5.8);
+        if (Math.random() < dt * (12 + risk * 28)) {
+          const capPos = {
+            'BLAST-01': [83, 242],
+            'N2-COND': [663, 302],
+            'HG-BUF': [711, 302],
+            'RES-COOL': [692, 474],
+          }[critTank.label] || [300, 240];
+          this.particles.spawnSteam(capPos[0], capPos[1], MathUtils.randRange(-22, 22), -95 - risk * 70, 7);
+        }
+      }
+
       this.shake = Math.max(0, this.shake - 18 * dt);
       this.batchBannerTimer = Math.max(0, this.batchBannerTimer - dt);
 
       // Audio loops & danger alarm
       this.sound.setContinuous(
-        Math.max(this.ventOpen * 0.95, activeLeaks * 0.45),
+        Math.max(this.ventOpen * 0.95, activeLeaks * 0.45, risk * 0.55),
         0.2 + this.bellowsPower * 0.8
       );
-      this.sound.tickAlarm(dt, overpressure || this.integrity < 25);
+      this.sound.tickAlarm(dt, overpressure || this.integrity < 25 || risk > 0.1);
 
       // 8. Batch Completion
       if (this.smeltProgress >= 100) {
@@ -1716,19 +1803,30 @@
         this.tankNetwork.onMechanismImpulse('batchCast', 10);
       }
 
-      // 9. Best Score & Game Over
+      // 9. Best Score & Non-Graphic Blowout / Integrity Failure Game Over
       if (this.score > this.bestScore) {
         this.bestScore = Math.floor(this.score);
       }
 
-      if (this.integrity <= 0) {
-        this.integrity = 0;
+      const blowout = this.tankNetwork.blowoutTriggered;
+      if (blowout || this.integrity <= 0) {
+        if (blowout) {
+          this.blowoutTank = blowout.label;
+          this.failureReason = `${blowout.label} EXCEEDED CRITICAL THRESHOLD (${Math.round(blowout.pressure)} kPa)`;
+          // Non-graphic safety relief steam burst
+          for (let i = 0; i < 16; i++) {
+            this.particles.spawnSteam(300 + MathUtils.randRange(-180, 180), 360, MathUtils.randRange(-60, 60), -130, 14);
+          }
+        } else {
+          this.integrity = 0;
+          this.blowoutTank = 'CRUCIBLE';
+          this.failureReason = 'CRUCIBLE HULL PRESSURE LIMIT EXCEEDED';
+        }
         this.state = 'GAME_OVER';
-        this.shake = 14;
+        this.shake = 12;
         this._saveBestScore();
         this.sound.setContinuous(0, 0);
         this.sound.playGameOver();
-        this.particles.spawnSpark(300, 360, '#ff4d6d', 40);
       }
 
       this.particles.update(dt);
@@ -1782,6 +1880,10 @@
 
       if (this.sim.batchBannerTimer > 0 && this.sim.state === 'PLAYING') {
         this._drawBatchBanner(ctx, W);
+      }
+
+      if (this.sim.tankNetwork.maxBlowoutRisk > 0 && this.sim.state === 'PLAYING') {
+        this._drawBlowoutWarningOverlay(ctx, W, H);
       }
 
       if (this.sim.state === 'TITLE') {
@@ -2159,10 +2261,26 @@
       ctx.lineWidth = 1;
       ctx.strokeRect(sgX, sgY, 10, sgH);
 
-      // Numeric kPa readout on Blast Tank
+      // Numeric kPa readout on Blast Tank + flashing blowout countdown when critical
       ctx.fillStyle = blastCol;
       ctx.font = 'bold 10px Consolas, monospace';
       ctx.fillText(`${Math.round(blast.pressure)} kPa`, tx + tw / 2, ty + 202);
+
+      if (blast.criticalTimer > 0) {
+        const flash = 0.5 + 0.5 * Math.sin(this.sim.time * 18);
+        ctx.strokeStyle = `rgba(255, 77, 109, ${flash})`;
+        ctx.lineWidth = 3;
+        this._roundRect(ctx, tx - 4, ty - 4, tw + 8, th + 8, 38);
+        ctx.stroke();
+
+        const rem = Math.max(0, CONFIG.BLOWOUT_THRESHOLD_SEC - blast.criticalTimer);
+        ctx.fillStyle = `rgba(180, 20, 42, ${0.75 + 0.25 * flash})`;
+        this._roundRect(ctx, tx + 3, ty + 14, tw - 6, 18, 4);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 10px Consolas, monospace';
+        ctx.fillText(`BLOWOUT ${rem.toFixed(1)}s`, tx + tw / 2, ty + 26);
+      }
 
       // TWIN AUXILIARY CONDENSER TANKS (N2 at x=644, HG at x=692)
       for (const [cx, key, shortLabel] of [
@@ -2216,6 +2334,20 @@
         ctx.fillStyle = tCol;
         ctx.font = 'bold 9px Consolas, monospace';
         ctx.fillText(`${Math.round(tankInfo.pressure)}`, cx + 19, 404);
+
+        if (tankInfo.criticalTimer > 0) {
+          const flash = 0.5 + 0.5 * Math.sin(this.sim.time * 18);
+          ctx.strokeStyle = `rgba(255, 77, 109, ${flash})`;
+          ctx.lineWidth = 2.5;
+          this._roundRect(ctx, cx - 3, 307, 44, 110, 16);
+          ctx.stroke();
+          const rem = Math.max(0, CONFIG.BLOWOUT_THRESHOLD_SEC - tankInfo.criticalTimer);
+          ctx.fillStyle = `rgba(180, 20, 42, ${0.85 * flash + 0.15})`;
+          ctx.fillRect(cx - 2, 286, 42, 13);
+          ctx.fillStyle = '#ffffff';
+          ctx.font = 'bold 9px Consolas, monospace';
+          ctx.fillText(`${rem.toFixed(1)}s`, cx + 19, 296);
+        }
       }
     }
 
@@ -3465,11 +3597,25 @@
       ctx.fillStyle = resCol;
       ctx.fillRect(bx, by + 1, bw * MathUtils.clamp(res.pressure / 120, 0, 1), 4);
 
-      // Numeric kPa readout
+      // Numeric kPa readout + flashing blowout warning if critical
       ctx.fillStyle = resCol;
       ctx.font = 'bold 8px Consolas, monospace';
       ctx.textAlign = 'center';
       ctx.fillText(`RES ${Math.round(res.pressure)}`, 695, 491);
+
+      if (res.criticalTimer > 0) {
+        const flash = 0.5 + 0.5 * Math.sin(this.sim.time * 18);
+        ctx.strokeStyle = `rgba(255, 77, 109, ${flash})`;
+        ctx.lineWidth = 2.5;
+        this._roundRect(ctx, 665, 477, 54, 34, 13);
+        ctx.stroke();
+        const rem = Math.max(0, CONFIG.BLOWOUT_THRESHOLD_SEC - res.criticalTimer);
+        ctx.fillStyle = `rgba(180, 20, 42, ${0.85 * flash + 0.15})`;
+        ctx.fillRect(671, 462, 42, 12);
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 9px Consolas, monospace';
+        ctx.fillText(`${rem.toFixed(1)}s`, 692, 471);
+      }
     }
 
     _drawSupplyCrateProp(ctx) {
@@ -4016,12 +4162,45 @@
       ctx.fillText('Press [R] to Restart Run', W / 2, H / 2 + 52);
     }
 
+    _drawBlowoutWarningOverlay(ctx, W, H) {
+      const tank = this.sim.tankNetwork.criticalTank;
+      const risk = this.sim.tankNetwork.maxBlowoutRisk;
+      if (!tank || risk <= 0) return;
+
+      const flash = 0.5 + 0.5 * Math.sin(this.sim.time * (10 + risk * 12));
+      const rem = Math.max(0, CONFIG.BLOWOUT_THRESHOLD_SEC - tank.criticalTimer);
+
+      // Subtle pulsing red border vignette (non-graphic)
+      ctx.save();
+      ctx.strokeStyle = `rgba(255, 77, 109, ${(0.25 + 0.45 * risk) * flash})`;
+      ctx.lineWidth = 10;
+      ctx.strokeRect(5, 5, W - 10, H - 10);
+
+      // Top warning banner
+      ctx.fillStyle = `rgba(42, 10, 16, ${0.82 + 0.14 * flash})`;
+      this._roundRect(ctx, W / 2 - 270, 86, 540, 36, 8);
+      ctx.fill();
+      ctx.strokeStyle = '#ff4d6d';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 13px Consolas, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(
+        `⚠ OVERPRESSURE: ${tank.label} (${Math.round(tank.pressure)} kPa) · BLOWOUT IN ${rem.toFixed(1)}s — VENT [SPC] OR TRANSFER!`,
+        W / 2,
+        109
+      );
+      ctx.restore();
+    }
+
     _drawGameOverOverlay(ctx, W, H) {
-      ctx.fillStyle = 'rgba(12, 8, 10, 0.8)';
+      ctx.fillStyle = 'rgba(10, 10, 14, 0.82)';
       ctx.fillRect(0, 0, W, H);
 
-      const cw = 520;
-      const ch = 310;
+      const cw = 560;
+      const ch = 336;
       const cx = (W - cw) / 2;
       const cy = (H - ch) / 2;
 
@@ -4034,24 +4213,46 @@
 
       ctx.textAlign = 'center';
       ctx.fillStyle = '#ff4d6d';
-      ctx.font = 'bold 30px Consolas, monospace';
-      ctx.fillText('CRUCIBLE RUPTURE!', W / 2, cy + 62);
+      ctx.font = 'bold 28px Consolas, monospace';
+      ctx.fillText('PRESSURE BLOWOUT SHUTDOWN', W / 2, cy + 56);
+
+      ctx.fillStyle = '#ffb3c1';
+      ctx.font = 'bold 13px Consolas, monospace';
+      ctx.fillText(
+        this.sim.failureReason || 'CRITICAL PRESSURE THRESHOLD EXCEEDED',
+        W / 2,
+        cy + 86
+      );
 
       ctx.fillStyle = '#e6c27a';
-      ctx.font = '16px Consolas, monospace';
-      ctx.fillText(`FINAL SCORE: ${Math.floor(this.sim.score)}`, W / 2, cy + 114);
-      ctx.fillText(`BATCHES CAST: ${this.sim.batchesCompleted}`, W / 2, cy + 144);
-      ctx.fillText(`PEAK PRESSURE: ${this.sim.peakPressure.toFixed(1)} kPa`, W / 2, cy + 174);
+      ctx.font = '15px Consolas, monospace';
+      ctx.fillText(`LEVEL REACHED: ${this.sim.batchesCompleted + 1}   ·   FINAL SCORE: ${Math.floor(this.sim.score)}`, W / 2, cy + 128);
+      ctx.fillText(`PEAK PRESSURE: ${this.sim.peakPressure.toFixed(1)} kPa   ·   ACTIVATIONS: ${this.sim.gameState.activationCount.total}`, W / 2, cy + 158);
       ctx.fillStyle = '#ffd166';
-      ctx.fillText(`BEST SCORE: ${Math.floor(this.sim.bestScore)}`, W / 2, cy + 204);
-
-      ctx.fillStyle = '#ffd166';
-      this._roundRect(ctx, W / 2 - 150, cy + 236, 300, 46, 8);
-      ctx.fill();
-
-      ctx.fillStyle = '#151922';
       ctx.font = 'bold 16px Consolas, monospace';
-      ctx.fillText('CLICK OR PRESS SPACE TO RETRY', W / 2, cy + 265);
+      ctx.fillText(`BEST SCORE: ${Math.floor(this.sim.bestScore)}`, W / 2, cy + 194);
+
+      // Recovery & Restart buttons
+      const { retryLevel, newRun } = CONFIG.CONTROLS;
+      const hoverRetry = MathUtils.pointInRect(this.input.pointer.x, this.input.pointer.y, retryLevel);
+      const hoverNew = MathUtils.pointInRect(this.input.pointer.x, this.input.pointer.y, newRun);
+
+      ctx.fillStyle = hoverRetry ? '#ffe08a' : '#ffd166';
+      this._roundRect(ctx, retryLevel.x, retryLevel.y, retryLevel.w, retryLevel.h, 8);
+      ctx.fill();
+      ctx.fillStyle = '#151922';
+      ctx.font = 'bold 14px Consolas, monospace';
+      ctx.fillText('RETRY LEVEL [SPACE]', retryLevel.x + retryLevel.w * 0.5, retryLevel.y + 28);
+
+      ctx.fillStyle = hoverNew ? '#2c3442' : '#1e242e';
+      this._roundRect(ctx, newRun.x, newRun.y, newRun.w, newRun.h, 8);
+      ctx.fill();
+      ctx.strokeStyle = '#c5944c';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.fillStyle = '#e6c27a';
+      ctx.font = 'bold 14px Consolas, monospace';
+      ctx.fillText('NEW RUN [R]', newRun.x + newRun.w * 0.5, newRun.y + 28);
     }
   }
 
@@ -4132,8 +4333,17 @@
       }
 
       if (this.sim.state === 'GAME_OVER') {
-        if (clicked || this.input.consumeKeyPress('Space') || this.input.consumeKeyPress('Enter')) {
+        if (
+          this.input.consumeKeyPress('KeyR') ||
+          (clicked && MathUtils.pointInRect(px, py, CONFIG.CONTROLS.newRun))
+        ) {
           this.sim.startGame();
+        } else if (
+          this.input.consumeKeyPress('Space') ||
+          this.input.consumeKeyPress('Enter') ||
+          (clicked && MathUtils.pointInRect(px, py, CONFIG.CONTROLS.retryLevel))
+        ) {
+          this.sim.restartLevel();
         }
         return;
       }
