@@ -44,16 +44,16 @@
     // Batches / Alloys
     BATCHES: [
       {
-        name: 'BRONZE ALLOY',
+        name: 'STARTER BAY · BRONZE',
         moltenColor: '#ff7b29',
         moltenCore: '#ffd27d',
-        targetMin: 35,
-        targetMax: 68,
-        bandWidth: 22,
-        driftSpeed: 0.35,
-        smeltRate: 11.5,
-        reagentInterval: 7.5,
-        surgeStrength: 16,
+        targetMin: 42,
+        targetMax: 62,
+        bandWidth: 26,
+        driftSpeed: 0.14,
+        smeltRate: 12,
+        reagentInterval: 9.0,
+        surgeStrength: 10,
       },
       {
         name: 'QUICKSILVER AMALGAM',
@@ -144,10 +144,11 @@
     ],
 
     EQ_TOLERANCE_KPA: 8.0,
+    STARTER_EQ_TOLERANCE_KPA: 10.0,
 
     // Per-level unbalanced starting tank pressures (kPa)
     LEVEL_TANKS: [
-      { blastTank: 76, condenserN2: 30, condenserHg: 66, reserveTank: 34 },
+      { blastTank: 66, condenserN2: 38, condenserHg: 52, reserveTank: 52 },
       { blastTank: 86, condenserN2: 76, condenserHg: 84, reserveTank: 68 },
       { blastTank: 24, condenserN2: 32, condenserHg: 26, reserveTank: 36 },
       { blastTank: 90, condenserN2: 26, condenserHg: 82, reserveTank: 28 },
@@ -901,6 +902,7 @@
         criticalHigh: spec.safeMax + 10,
         criticalTimer: 0,
         blowoutRisk: 0,
+        enabled: true,
         state: 'SAFE',
         active: false,
       };
@@ -913,6 +915,10 @@
         condenserHg: this._makeTank(CONFIG.TANKS.condenserHg),
         reserveTank: this._makeTank(CONFIG.TANKS.reserveTank),
       };
+      this.starterMode = levelIndex === 0;
+      this.activeTankKeys = this.starterMode
+        ? ['blastTank', 'condenserN2']
+        : ['blastTank', 'condenserN2', 'condenserHg', 'reserveTank'];
       this.valves = { v1: false, v2: false, v3: false };
       this.transferFlow = 0;
       this.tankSpread = 0;
@@ -925,6 +931,11 @@
     }
 
     initForLevel(levelIndex = 0) {
+      this.starterMode = levelIndex === 0;
+      this.activeTankKeys = this.starterMode
+        ? ['blastTank', 'condenserN2']
+        : ['blastTank', 'condenserN2', 'condenserHg', 'reserveTank'];
+
       const presets = CONFIG.LEVEL_TANKS;
       const idx = Math.min(levelIndex, presets.length - 1);
       const base = presets[idx];
@@ -934,6 +945,11 @@
       this.tanks.condenserN2.pressure = MathUtils.clamp(base.condenserN2 - (levelIndex % 2 === 0 ? swing : -swing), 12, 108);
       this.tanks.condenserHg.pressure = MathUtils.clamp(base.condenserHg + swing * 0.5, 12, 108);
       this.tanks.reserveTank.pressure = MathUtils.clamp(base.reserveTank - swing * 0.5, 12, 108);
+
+      this.tanks.blastTank.enabled = true;
+      this.tanks.condenserN2.enabled = true;
+      this.tanks.condenserHg.enabled = !this.starterMode;
+      this.tanks.reserveTank.enabled = !this.starterMode;
 
       for (const tank of Object.values(this.tanks)) {
         tank.criticalTimer = 0;
@@ -950,6 +966,9 @@
     }
 
     toggleValve(valveId) {
+      if (this.starterMode && valveId !== 'v1') {
+        return false;
+      }
       if (Object.prototype.hasOwnProperty.call(this.valves, valveId)) {
         this.valves[valveId] = !this.valves[valveId];
         return this.valves[valveId];
@@ -961,11 +980,17 @@
       let minP = Infinity;
       let maxP = -Infinity;
       let safe = true;
-      for (const tank of Object.values(this.tanks)) {
+      for (const key of this.activeTankKeys) {
+        const tank = this.tanks[key];
         this._classifyTank(tank);
         if (tank.pressure < minP) minP = tank.pressure;
         if (tank.pressure > maxP) maxP = tank.pressure;
         if (tank.state !== 'SAFE') safe = false;
+      }
+      for (const tank of Object.values(this.tanks)) {
+        if (!tank.enabled) {
+          tank.state = 'SAFE';
+        }
       }
       this.tankSpread = maxP - minP;
       this.allSafe = safe;
@@ -1045,25 +1070,33 @@
       };
 
       transferPair(blastTank, condenserN2, this.valves.v1);
-      transferPair(condenserN2, condenserHg, this.valves.v2);
-      transferPair(condenserHg, reserveTank, this.valves.v3);
+      if (!this.starterMode) {
+        transferPair(condenserN2, condenserHg, this.valves.v2);
+        transferPair(condenserHg, reserveTank, this.valves.v3);
+      } else {
+        condenserHg.pressure = 52;
+        reserveTank.pressure = 52;
+      }
 
       // Active leak bleed across unsealed manifold
       if (activeLeaks > 0) {
         condenserN2.pressure -= activeLeaks * 2.4 * dt;
-        condenserHg.pressure -= activeLeaks * 2.8 * dt;
+        if (!this.starterMode) {
+          condenserHg.pressure -= activeLeaks * 2.8 * dt;
+        }
       }
 
-      condenserN2.active = this.valves.v1 || this.valves.v2 || trimDir < 0;
-      condenserHg.active = this.valves.v2 || this.valves.v3 || trimDir > 0;
-      reserveTank.active = this.valves.v3 || ventOpen > 0.15;
+      condenserN2.active = this.valves.v1 || (!this.starterMode && (this.valves.v2 || trimDir < 0));
+      condenserHg.active = !this.starterMode && (this.valves.v2 || this.valves.v3 || trimDir > 0);
+      reserveTank.active = !this.starterMode && (this.valves.v3 || ventOpen > 0.15);
 
-      // 3. Clamp, classify each tank, update critical blowout timers & recovery
+      // 3. Clamp, classify active tanks, update critical blowout timers & recovery
       let worstTank = null;
       let worstRisk = 0;
       this.blowoutTriggered = null;
 
-      for (const tank of Object.values(this.tanks)) {
+      for (const key of this.activeTankKeys) {
+        const tank = this.tanks[key];
         tank.pressure = MathUtils.clamp(tank.pressure, 5, 118);
         if (tank.pressure > tank.criticalHigh) {
           tank.criticalTimer += dt;
@@ -1085,7 +1118,9 @@
       this._recomputeMetrics();
 
       // 4. Net tank-network pressure feedback into the U-Tube Manometer
-      const avgSupport = (blastTank.pressure + condenserHg.pressure + condenserN2.pressure) / 3;
+      const avgSupport = this.starterMode
+        ? (blastTank.pressure + condenserN2.pressure) * 0.5
+        : (blastTank.pressure + condenserHg.pressure + condenserN2.pressure) / 3;
       this.manometerCouplingKpa = MathUtils.clamp((avgSupport - 54) * 0.2, -8, 10);
     }
   }
@@ -1122,10 +1157,10 @@
           temperature: 680,
         },
         tankStates: {
-          blastTank: { pressure: 56, safeMin: 35, safeMax: 85, state: 'SAFE', active: false },
-          condenserN2: { pressure: 58, safeMin: 40, safeMax: 82, state: 'SAFE', active: false },
-          condenserHg: { pressure: 48, safeMin: 28, safeMax: 88, state: 'SAFE', active: false },
-          reserveTank: { pressure: 50, safeMin: 30, safeMax: 78, state: 'SAFE', active: false },
+          blastTank: { pressure: 66, safeMin: 35, safeMax: 85, state: 'SAFE', active: false, enabled: true },
+          condenserN2: { pressure: 38, safeMin: 40, safeMax: 82, state: 'SAFE', active: false, enabled: true },
+          condenserHg: { pressure: 52, safeMin: 28, safeMax: 88, state: 'SAFE', active: false, enabled: false },
+          reserveTank: { pressure: 52, safeMin: 30, safeMax: 78, state: 'SAFE', active: false, enabled: false },
         },
         activationCount: {
           bellows: 0,
@@ -1222,6 +1257,7 @@
         dst.blowoutRisk = src.blowoutRisk;
         dst.state = src.state;
         dst.active = src.active;
+        dst.enabled = src.enabled;
       }
 
       // Cooling & process timers
@@ -1366,6 +1402,8 @@
       this.statusColor = '#7ae582';
       this.failureReason = '';
       this.blowoutTank = null;
+      this.tutorialStep = 1;
+      this.tutorialMoveDist = 0;
 
       this.manometer.reset();
       this.tankNetwork.reset(0);
@@ -1389,6 +1427,8 @@
       this.reagentTimer = 3.2;
       this.failureReason = '';
       this.blowoutTank = null;
+      this.tutorialStep = this.batchIndex === 0 ? 1 : 4;
+      this.tutorialMoveDist = 0;
       for (const leak of this.leaks) {
         leak.active = false;
         leak.age = 0;
@@ -1405,6 +1445,13 @@
 
     toggleValve(valveId) {
       if (this.state !== 'PLAYING') return false;
+      if (this.tankNetwork.starterMode && valveId !== 'v1') {
+        const pvOff = CONFIG.PIPE_VALVES.find((v) => v.id === valveId);
+        if (pvOff) {
+          this.particles.spawnText(pvOff.x, pvOff.y - 18, 'STANDBY (LVL 2+)', '#9aa5b4');
+        }
+        return false;
+      }
       const isOpen = this.tankNetwork.toggleValve(valveId);
       this._recordActivation('valves');
       this.sound.playClang();
@@ -1513,9 +1560,15 @@
       }
 
       const batch = this.currentBatch;
+      const isStarter = this.batchIndex === 0;
 
       // 0. Update Playable Maintenance Worker (WASD / Arrow movement + AABB collisions)
+      const prevPx = this.player.x;
+      const prevPy = this.player.y;
       this.player.update(dt, input, this.particles, this.colliders, true);
+      if (isStarter) {
+        this.tutorialMoveDist += Math.hypot(this.player.x - prevPx, this.player.y - prevPy);
+      }
 
       // 1. Controls: Bellows, Vent & Manometer Liquid Balance Trim
       const holdingBellows = input.isHoldingBellows(this.player);
@@ -1552,17 +1605,19 @@
         Math.sin(this.targetPhase) * amp * 0.72 +
         Math.sin(this.targetPhase * 2.17) * amp * 0.28;
 
-      // 3. Reagents falling from hopper into crucible
-      this.reagentTimer -= dt;
-      if (!this.fallingReagent && this.reagentTimer <= 0) {
-        this.fallingReagent = {
-          spec: this.nextReagent,
-          x: 300,
-          y: 162,
-          vy: 140,
-        };
-        this.nextReagent = this._pickReagent();
-        this.reagentTimer = batch.reagentInterval;
+      // 3. Reagents falling from hopper into crucible (disabled in calm Level 1 starter bay)
+      if (!isStarter) {
+        this.reagentTimer -= dt;
+        if (!this.fallingReagent && this.reagentTimer <= 0) {
+          this.fallingReagent = {
+            spec: this.nextReagent,
+            x: 300,
+            y: 162,
+            vy: 140,
+          };
+          this.nextReagent = this._pickReagent();
+          this.reagentTimer = batch.reagentInterval;
+        }
       }
 
       if (this.fallingReagent) {
@@ -1581,7 +1636,7 @@
         }
       }
 
-      // 4. Pipe Leaks
+      // 4. Pipe Leaks (disabled in calm Level 1 starter bay)
       let activeLeaks = 0;
       for (const leak of this.leaks) {
         if (leak.active) {
@@ -1593,22 +1648,24 @@
         }
       }
 
-      this.leakSpawnCooldown -= dt;
-      const leakChanceRate = this.pressure > 82 ? 0.55 : 0.14;
-      if (
-        this.leakSpawnCooldown <= 0 &&
-        activeLeaks < 2 + Math.min(1, Math.floor(this.batchIndex / 2)) &&
-        Math.random() < dt * leakChanceRate
-      ) {
-        const closed = this.leaks.filter((l) => !l.active);
-        if (closed.length > 0) {
-          const chosen = closed[Math.floor(Math.random() * closed.length)];
-          chosen.active = true;
-          chosen.age = 0;
-          this.leakSpawnCooldown = Math.max(4.5, 9 - this.batchIndex * 0.7);
-          this.sound.playLeakBurst();
-          this.particles.spawnSpark(chosen.x, chosen.y, '#ff595e', 10);
-          this.particles.spawnText(chosen.x, chosen.y - 26, 'PIPE LEAK!', '#ff758f');
+      if (!isStarter) {
+        this.leakSpawnCooldown -= dt;
+        const leakChanceRate = this.pressure > 82 ? 0.55 : 0.14;
+        if (
+          this.leakSpawnCooldown <= 0 &&
+          activeLeaks < 2 + Math.min(1, Math.floor(this.batchIndex / 2)) &&
+          Math.random() < dt * leakChanceRate
+        ) {
+          const closed = this.leaks.filter((l) => !l.active);
+          if (closed.length > 0) {
+            const chosen = closed[Math.floor(Math.random() * closed.length)];
+            chosen.active = true;
+            chosen.age = 0;
+            this.leakSpawnCooldown = Math.max(4.5, 9 - this.batchIndex * 0.7);
+            this.sound.playLeakBurst();
+            this.particles.spawnSpark(chosen.x, chosen.y, '#ff595e', 10);
+            this.particles.spawnText(chosen.x, chosen.y - 26, 'PIPE LEAK!', '#ff758f');
+          }
         }
       }
 
@@ -1672,15 +1729,33 @@
         this.inZone
       );
 
-      const tanksEqualized = this.tankNetwork.tankSpread <= CONFIG.EQ_TOLERANCE_KPA;
+      const eqTolerance = isStarter ? CONFIG.STARTER_EQ_TOLERANCE_KPA : CONFIG.EQ_TOLERANCE_KPA;
+      const tanksEqualized = this.tankNetwork.tankSpread <= eqTolerance;
       const allTanksSafe = this.tankNetwork.allSafe;
-      const anyTankCritical = Object.values(this.tankNetwork.tanks).some((t) => t.state === 'CRITICAL');
+      const anyTankCritical = this.tankNetwork.activeTankKeys.some(
+        (key) => this.tankNetwork.tanks[key].state === 'CRITICAL'
+      );
       this.puzzleReady =
         this.inZone &&
         pState === 'SAFE' &&
         tanksEqualized &&
         allTanksSafe &&
         activeLeaks === 0;
+
+      // Gradual Level 1 tutorial progression
+      if (isStarter) {
+        if (this.tutorialStep === 1 && this.tutorialMoveDist >= 45) {
+          this.tutorialStep = 2;
+        }
+        if (this.tutorialStep === 2 && this.tankNetwork.valves.v1) {
+          this.tutorialStep = 3;
+        }
+        if (this.tutorialStep === 3 && tanksEqualized && allTanksSafe) {
+          this.tutorialStep = 4;
+        }
+      } else {
+        this.tutorialStep = 4;
+      }
 
       const overpressure = Math.max(this.pressure, kpa) >= CONFIG.REDLINE_KPA;
       const underpressure = kpa <= CONFIG.STALL_KPA;
@@ -1793,7 +1868,9 @@
         const bonus = 350 + this.batchesCompleted * 150;
         this.score += bonus;
         this.integrity = Math.min(100, this.integrity + 18);
-        this.batchBannerText = `BATCH ${String(this.batchesCompleted).padStart(2, '0')} POURED  +${bonus}`;
+        this.batchBannerText = this.batchIndex === 1
+          ? `STARTER COMPLETE! +${bonus} · ALL 4 TANKS ONLINE`
+          : `BATCH ${String(this.batchesCompleted).padStart(2, '0')} POURED  +${bonus}`;
         this.batchBannerTimer = 2.4;
         this.sound.playBatchComplete();
         this.particles.spawnSpark(300, 360, '#ffd166', 24);
@@ -1880,6 +1957,12 @@
 
       if (this.sim.batchBannerTimer > 0 && this.sim.state === 'PLAYING') {
         this._drawBatchBanner(ctx, W);
+      } else if (
+        this.sim.batchIndex === 0 &&
+        this.sim.state === 'PLAYING' &&
+        this.sim.tankNetwork.maxBlowoutRisk === 0
+      ) {
+        this._drawStarterGuideBanner(ctx, W);
       }
 
       if (this.sim.tankNetwork.maxBlowoutRisk > 0 && this.sim.state === 'PLAYING') {
@@ -2141,23 +2224,24 @@
 
       // Interactive Transfer Valve Handwheels (V1, V2, V3) on Tank Interconnections
       for (const pv of CONFIG.PIPE_VALVES) {
-        const isOpen = valves[pv.id];
-        const hover = MathUtils.dist(this.input.pointer.x, this.input.pointer.y, pv.x, pv.y) <= pv.r;
+        const standby = this.sim.tankNetwork.starterMode && pv.id !== 'v1';
+        const isOpen = !standby && valves[pv.id];
+        const hover = !standby && MathUtils.dist(this.input.pointer.x, this.input.pointer.y, pv.x, pv.y) <= pv.r;
 
         ctx.save();
         ctx.translate(pv.x, pv.y);
         if (isOpen && trimActive) {
           ctx.rotate(this.sim.time * 4 * (transferFlow >= 0 ? 1 : -1));
         }
-        ctx.fillStyle = isOpen ? '#245c38' : '#7a2525';
+        ctx.fillStyle = standby ? '#262c36' : isOpen ? '#245c38' : '#7a2525';
         ctx.beginPath();
         ctx.arc(0, 0, 11, 0, Math.PI * 2);
         ctx.fill();
-        ctx.strokeStyle = hover ? '#ffd166' : isOpen ? '#7ae582' : '#1d1010';
+        ctx.strokeStyle = standby ? '#455060' : hover ? '#ffd166' : isOpen ? '#7ae582' : '#1d1010';
         ctx.lineWidth = 2;
         ctx.stroke();
 
-        ctx.strokeStyle = isOpen ? '#b8f28b' : '#f28b82';
+        ctx.strokeStyle = standby ? '#5b6678' : isOpen ? '#b8f28b' : '#f28b82';
         ctx.lineWidth = 1.6;
         ctx.beginPath();
         ctx.moveTo(-8, 0);
@@ -2170,10 +2254,10 @@
         // Compact V1/V2/V3 badge
         ctx.fillStyle = 'rgba(13, 17, 23, 0.88)';
         ctx.fillRect(pv.x - 13, pv.y - 24, 26, 12);
-        ctx.fillStyle = isOpen ? '#7ae582' : '#ff8592';
+        ctx.fillStyle = standby ? '#6b7688' : isOpen ? '#7ae582' : '#ff8592';
         ctx.font = 'bold 9px Consolas, monospace';
         ctx.textAlign = 'center';
-        ctx.fillText(pv.label, pv.x, pv.y - 15);
+        ctx.fillText(standby ? 'STBY' : pv.label, pv.x, pv.y - 15);
       }
 
       const gs = this.sim.gameState;
@@ -2288,21 +2372,22 @@
         [692, 'condenserHg', 'HG'],
       ]) {
         const tankInfo = gs.tankStates[key];
-        const tCol = stateColorOf(tankInfo.state);
+        const standby = tankInfo.enabled === false;
+        const tCol = standby ? '#5b6678' : stateColorOf(tankInfo.state);
 
         const cGrad = ctx.createLinearGradient(cx, 0, cx + 38, 0);
-        cGrad.addColorStop(0, '#28313d');
-        cGrad.addColorStop(0.35, '#59677b');
+        cGrad.addColorStop(0, standby ? '#1f252e' : '#28313d');
+        cGrad.addColorStop(0.35, standby ? '#394250' : '#59677b');
         cGrad.addColorStop(1, '#1b2029');
         ctx.fillStyle = cGrad;
         this._roundRect(ctx, cx, 310, 38, 104, 15);
         ctx.fill();
-        ctx.strokeStyle = tankInfo.state === 'CRITICAL' ? '#ff4d6d' : '#11151b';
+        ctx.strokeStyle = !standby && tankInfo.state === 'CRITICAL' ? '#ff4d6d' : '#11151b';
         ctx.lineWidth = 2;
         ctx.stroke();
 
         // Brass collar & state LED
-        ctx.fillStyle = '#b58441';
+        ctx.fillStyle = standby ? '#525b68' : '#b58441';
         ctx.fillRect(cx + 8, 302, 22, 10);
         ctx.fillStyle = tCol;
         ctx.beginPath();
@@ -2315,27 +2400,29 @@
         const barH = 44;
         ctx.fillStyle = '#0b0e14';
         ctx.fillRect(barX, barY, 10, barH);
-        const sTop = barY + barH * (1 - tankInfo.safeMax / 120);
-        const sBot = barY + barH * (1 - tankInfo.safeMin / 120);
-        ctx.fillStyle = 'rgba(122, 229, 130, 0.25)';
-        ctx.fillRect(barX, sTop, 10, sBot - sTop);
-        const fillH = barH * MathUtils.clamp(tankInfo.pressure / 120, 0, 1);
-        ctx.fillStyle = tCol;
-        ctx.fillRect(barX + 2, barY + barH - fillH, 6, fillH);
+        if (!standby) {
+          const sTop = barY + barH * (1 - tankInfo.safeMax / 120);
+          const sBot = barY + barH * (1 - tankInfo.safeMin / 120);
+          ctx.fillStyle = 'rgba(122, 229, 130, 0.25)';
+          ctx.fillRect(barX, sTop, 10, sBot - sTop);
+          const fillH = barH * MathUtils.clamp(tankInfo.pressure / 120, 0, 1);
+          ctx.fillStyle = tCol;
+          ctx.fillRect(barX + 2, barY + barH - fillH, 6, fillH);
+        }
         ctx.strokeStyle = '#3b4454';
         ctx.lineWidth = 1;
         ctx.strokeRect(barX, barY, 10, barH);
 
         // Label & numeric kPa
-        ctx.fillStyle = '#e5dcc8';
+        ctx.fillStyle = standby ? '#7d8899' : '#e5dcc8';
         ctx.font = 'bold 10px Consolas, monospace';
         ctx.textAlign = 'center';
         ctx.fillText(shortLabel, cx + 19, 391);
         ctx.fillStyle = tCol;
         ctx.font = 'bold 9px Consolas, monospace';
-        ctx.fillText(`${Math.round(tankInfo.pressure)}`, cx + 19, 404);
+        ctx.fillText(standby ? 'STBY' : `${Math.round(tankInfo.pressure)}`, cx + 19, 404);
 
-        if (tankInfo.criticalTimer > 0) {
+        if (!standby && tankInfo.criticalTimer > 0) {
           const flash = 0.5 + 0.5 * Math.sin(this.sim.time * 18);
           ctx.strokeStyle = `rgba(255, 77, 109, ${flash})`;
           ctx.lineWidth = 2.5;
@@ -2688,22 +2775,28 @@
       ctx.fill();
       ctx.stroke();
 
-      // Next reagent indicator inside hopper
+      // Next reagent indicator inside hopper (Calm Mode notice on Level 1 starter)
       const next = this.sim.nextReagent;
+      const isStarter = this.sim.batchIndex === 0;
       ctx.fillStyle = '#12161d';
       this._roundRect(ctx, cx - 50, 104, 100, 26, 4);
       ctx.fill();
-      ctx.fillStyle = next.color;
+      ctx.fillStyle = isStarter ? '#7ae582' : next.color;
       ctx.font = 'bold 11px Consolas, monospace';
       ctx.textAlign = 'center';
-      ctx.fillText(`NEXT: ${next.label}`, cx, 121);
+      ctx.fillText(isStarter ? 'CALM BAY' : `NEXT: ${next.label}`, cx, 121);
 
       // Countdown bar for next reagent
-      const pct = MathUtils.clamp(1 - this.sim.reagentTimer / batch.reagentInterval, 0, 1);
       ctx.fillStyle = 'rgba(255,255,255,0.12)';
       ctx.fillRect(cx - 34, 136, 68, 5);
-      ctx.fillStyle = next.color;
-      ctx.fillRect(cx - 34, 136, 68 * pct, 5);
+      if (isStarter) {
+        ctx.fillStyle = 'rgba(122, 229, 130, 0.45)';
+        ctx.fillRect(cx - 34, 136, 68, 5);
+      } else {
+        const pct = MathUtils.clamp(1 - this.sim.reagentTimer / batch.reagentInterval, 0, 1);
+        ctx.fillStyle = next.color;
+        ctx.fillRect(cx - 34, 136, 68 * pct, 5);
+      }
 
       // Falling reagent capsule
       if (this.sim.fallingReagent) {
@@ -3552,7 +3645,14 @@
     _drawReserveTankProp(ctx) {
       // Horizontal pressurized Reserve Coolant Tank on steel cradles (collider: x=668..716, y=492..516)
       const res = this.sim.gameState.tankStates.reserveTank;
-      const resCol = res.state === 'CRITICAL' ? '#ff4d6d' : res.state === 'WARNING' ? '#ffb703' : '#7ae582';
+      const standby = res.enabled === false;
+      const resCol = standby
+        ? '#5b6678'
+        : res.state === 'CRITICAL'
+          ? '#ff4d6d'
+          : res.state === 'WARNING'
+            ? '#ffb703'
+            : '#7ae582';
 
       ctx.fillStyle = 'rgba(0,0,0,0.4)';
       ctx.beginPath();
@@ -3566,18 +3666,18 @@
 
       // Horizontal cylinder body
       const cylGrad = ctx.createLinearGradient(0, 480, 0, 508);
-      cylGrad.addColorStop(0, '#5a687d');
-      cylGrad.addColorStop(0.5, '#343d4d');
+      cylGrad.addColorStop(0, standby ? '#394250' : '#5a687d');
+      cylGrad.addColorStop(0.5, standby ? '#262c36' : '#343d4d');
       cylGrad.addColorStop(1, '#1a2029');
       ctx.fillStyle = cylGrad;
       this._roundRect(ctx, 668, 480, 48, 28, 12);
       ctx.fill();
-      ctx.strokeStyle = res.state === 'CRITICAL' ? '#ff4d6d' : '#10141a';
+      ctx.strokeStyle = !standby && res.state === 'CRITICAL' ? '#ff4d6d' : '#10141a';
       ctx.lineWidth = 2;
       ctx.stroke();
 
       // Brass pressure cap & status LED
-      ctx.fillStyle = '#b58441';
+      ctx.fillStyle = standby ? '#525b68' : '#b58441';
       ctx.fillRect(687, 474, 10, 7);
       ctx.fillStyle = resCol;
       ctx.beginPath();
@@ -3590,20 +3690,22 @@
       const bw = 36;
       ctx.fillStyle = '#0a0d12';
       ctx.fillRect(bx, by, bw, 6);
-      const sLeft = bx + bw * (res.safeMin / 120);
-      const sRight = bx + bw * (res.safeMax / 120);
-      ctx.fillStyle = 'rgba(122, 229, 130, 0.25)';
-      ctx.fillRect(sLeft, by, sRight - sLeft, 6);
-      ctx.fillStyle = resCol;
-      ctx.fillRect(bx, by + 1, bw * MathUtils.clamp(res.pressure / 120, 0, 1), 4);
+      if (!standby) {
+        const sLeft = bx + bw * (res.safeMin / 120);
+        const sRight = bx + bw * (res.safeMax / 120);
+        ctx.fillStyle = 'rgba(122, 229, 130, 0.25)';
+        ctx.fillRect(sLeft, by, sRight - sLeft, 6);
+        ctx.fillStyle = resCol;
+        ctx.fillRect(bx, by + 1, bw * MathUtils.clamp(res.pressure / 120, 0, 1), 4);
+      }
 
       // Numeric kPa readout + flashing blowout warning if critical
       ctx.fillStyle = resCol;
       ctx.font = 'bold 8px Consolas, monospace';
       ctx.textAlign = 'center';
-      ctx.fillText(`RES ${Math.round(res.pressure)}`, 695, 491);
+      ctx.fillText(standby ? 'RES STBY' : `RES ${Math.round(res.pressure)}`, 695, 491);
 
-      if (res.criticalTimer > 0) {
+      if (!standby && res.criticalTimer > 0) {
         const flash = 0.5 + 0.5 * Math.sin(this.sim.time * 18);
         ctx.strokeStyle = `rgba(255, 77, 109, ${flash})`;
         ctx.lineWidth = 2.5;
@@ -3870,13 +3972,15 @@
         '#4cc9f0'
       );
 
+      const starterMode = this.sim.tankNetwork.starterMode;
+
       this._drawBrassButton(
         ctx,
         seal,
-        activeLeaks > 0 ? `SEAL (${activeLeaks})` : 'PIPES OK',
-        'KEY [F]',
-        activeLeaks > 0,
-        activeLeaks > 0 ? '#ff4d6d' : '#7ae582'
+        starterMode ? 'PIPES CALM' : activeLeaks > 0 ? `SEAL (${activeLeaks})` : 'PIPES OK',
+        starterMode ? 'NO LEAKS (L1)' : 'KEY [F]',
+        !starterMode && activeLeaks > 0,
+        starterMode ? '#5b6678' : activeLeaks > 0 ? '#ff4d6d' : '#7ae582'
       );
 
       this._drawBrassButton(
@@ -3892,18 +3996,18 @@
         ctx,
         valve2,
         'V2 N2↔HG',
-        valves.v2 ? '[2] OPEN' : '[2] SHUT',
-        valves.v2,
-        '#7ae582'
+        starterMode ? 'STANDBY (L2+)' : valves.v2 ? '[2] OPEN' : '[2] SHUT',
+        !starterMode && valves.v2,
+        starterMode ? '#5b6678' : '#7ae582'
       );
 
       this._drawBrassButton(
         ctx,
         valve3,
         'V3 HG↔R',
-        valves.v3 ? '[3] OPEN' : '[3] SHUT',
-        valves.v3,
-        '#7ae582'
+        starterMode ? 'STANDBY (L2+)' : valves.v3 ? '[3] OPEN' : '[3] SHUT',
+        !starterMode && valves.v3,
+        starterMode ? '#5b6678' : '#7ae582'
       );
     }
 
@@ -4086,6 +4190,52 @@
       ctx.font = 'bold 16px Consolas, monospace';
       ctx.textAlign = 'center';
       ctx.fillText(this.sim.batchBannerText, W / 2, 120);
+      ctx.restore();
+    }
+
+    _drawStarterGuideBanner(ctx, _W) {
+      const step = this.sim.tutorialStep || 1;
+      const guides = {
+        1: {
+          title: 'STARTER STEP 1/4 · CALM FOUNDRY SECTION',
+          detail: 'Move with [WASD / ARROWS] · Safe band: 42–62 kPa',
+        },
+        2: {
+          title: 'STARTER STEP 2/4 · LINK BLAST-01 & N2',
+          detail: 'Press [1] or click V1 to connect the two starter tanks',
+        },
+        3: {
+          title: 'STARTER STEP 3/4 · EQUALIZE TWO TANKS',
+          detail: 'Hold [X] (+BAL) or [Z] until SPREAD <= 10.0 kPa',
+        },
+        4: {
+          title: 'STARTER STEP 4/4 · HOLD GREEN BAND TO SMELT',
+          detail: 'Hold [Q] Bellows / [SPACE] Vent to keep slag in GREEN',
+        },
+      };
+      const info = guides[step] || guides[4];
+
+      const gx = 366;
+      const gy = 82;
+      const gw = 382;
+      const gh = 44;
+
+      ctx.save();
+      ctx.fillStyle = 'rgba(13, 18, 26, 0.92)';
+      this._roundRect(ctx, gx, gy, gw, gh, 7);
+      ctx.fill();
+      ctx.strokeStyle = step >= 4 ? '#7ae582' : '#4cc9f0';
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+
+      ctx.textAlign = 'center';
+      ctx.fillStyle = step >= 4 ? '#7ae582' : '#4cc9f0';
+      ctx.font = 'bold 11px Consolas, monospace';
+      ctx.fillText(info.title, gx + gw * 0.5, gy + 16);
+
+      ctx.fillStyle = '#e5dcc8';
+      ctx.font = '11px Consolas, monospace';
+      ctx.fillText(info.detail, gx + gw * 0.5, gy + 34);
       ctx.restore();
     }
 
