@@ -31,6 +31,14 @@
     COLUMN_MIN_MM: 50,
     COLUMN_MAX_MM: 950,
 
+    // Interconnected industrial pressure tank specifications
+    TANKS: {
+      blastTank: { label: 'BLAST-01', initial: 56, safeMin: 35, safeMax: 85 },
+      condenserN2: { label: 'N2-COND', initial: 58, safeMin: 40, safeMax: 82 },
+      condenserHg: { label: 'HG-BUF', initial: 48, safeMin: 28, safeMax: 88 },
+      reserveTank: { label: 'RES-COOL', initial: 50, safeMin: 30, safeMax: 78 },
+    },
+
     // Batches / Alloys
     BATCHES: [
       {
@@ -852,6 +860,111 @@
   }
 
   /* ============================================================================
+   * 6A. INTERCONNECTED INDUSTRIAL PRESSURE TANK NETWORK
+   * ========================================================================== */
+  class TankNetwork {
+    constructor() {
+      this.reset();
+    }
+
+    _makeTank(spec) {
+      return {
+        label: spec.label,
+        pressure: spec.initial,
+        safeMin: spec.safeMin,
+        safeMax: spec.safeMax,
+        state: 'SAFE',
+        active: false,
+      };
+    }
+
+    reset() {
+      this.tanks = {
+        blastTank: this._makeTank(CONFIG.TANKS.blastTank),
+        condenserN2: this._makeTank(CONFIG.TANKS.condenserN2),
+        condenserHg: this._makeTank(CONFIG.TANKS.condenserHg),
+        reserveTank: this._makeTank(CONFIG.TANKS.reserveTank),
+      };
+      this.manometerCouplingKpa = 0;
+    }
+
+    _classifyTank(tank) {
+      if (tank.pressure >= tank.safeMin && tank.pressure <= tank.safeMax) {
+        tank.state = 'SAFE';
+      } else if (
+        tank.pressure >= tank.safeMin - 10 &&
+        tank.pressure <= tank.safeMax + 10
+      ) {
+        tank.state = 'WARNING';
+      } else {
+        tank.state = 'CRITICAL';
+      }
+    }
+
+    onMechanismImpulse(kind, deltaKpa) {
+      if (kind === 'leakSeal') {
+        this.tanks.condenserN2.pressure = MathUtils.clamp(this.tanks.condenserN2.pressure + deltaKpa, 5, 118);
+        this.tanks.condenserHg.pressure = MathUtils.clamp(this.tanks.condenserHg.pressure + deltaKpa * 0.6, 5, 118);
+      } else if (kind === 'batchCast') {
+        this.tanks.reserveTank.pressure = MathUtils.clamp(this.tanks.reserveTank.pressure + deltaKpa, 5, 118);
+      } else if (kind === 'zeroTrim') {
+        this.tanks.condenserHg.pressure = MathUtils.lerp(this.tanks.condenserHg.pressure, this.tanks.condenserN2.pressure, 0.35);
+      }
+    }
+
+    update(dt, { manifoldPressure, manometerKpa, bellowsPower, ventOpen, trimDir, activeLeaks }) {
+      const { blastTank, condenserN2, condenserHg, reserveTank } = this.tanks;
+
+      // 1. Mechanism-driven pressure updates
+      // Bellows compresses Blast Tank-01; releasing slowly recharges toward 58 kPa
+      const blastDrive = bellowsPower > 0.1
+        ? bellowsPower * 24
+        : (58 - blastTank.pressure) * 0.45;
+      blastTank.pressure += (blastDrive - ventOpen * 16) * dt;
+      blastTank.active = bellowsPower > 0.15;
+
+      // N2 Condenser tracks manifold pressure & cools/drops when -BAL trim or Vent is active
+      const n2Target = manifoldPressure * 0.85 + 10 - (trimDir < 0 ? 18 : 0) - ventOpen * 14;
+      condenserN2.pressure += (n2Target - condenserN2.pressure) * 1.4 * dt;
+      condenserN2.active = trimDir < 0 || ventOpen > 0.15;
+
+      // HG Buffer is directly coupled to the Molten-Slag Manometer & +BAL trim
+      const hgTarget = manometerKpa + (trimDir > 0 ? 14 : 0) - activeLeaks * 6;
+      condenserHg.pressure += (hgTarget - condenserHg.pressure) * 2.1 * dt;
+      condenserHg.active = trimDir > 0 || bellowsPower > 0.15;
+
+      // Reserve Coolant Tank absorbs vented exhaust pressure and cools gradually
+      const resTarget = 48 + ventOpen * 32 - bellowsPower * 8;
+      reserveTank.pressure += (resTarget - reserveTank.pressure) * 1.1 * dt;
+      reserveTank.active = ventOpen > 0.15;
+
+      // 2. Interconnected pipe equalization across the tank network
+      const eqRate = activeLeaks > 0 ? 0.35 : 0.75;
+      const dBlastN2 = (blastTank.pressure - condenserN2.pressure) * eqRate * dt;
+      blastTank.pressure -= dBlastN2 * 0.35;
+      condenserN2.pressure += dBlastN2 * 0.35;
+
+      const dN2Hg = (condenserN2.pressure - condenserHg.pressure) * 0.85 * dt;
+      condenserN2.pressure -= dN2Hg * 0.4;
+      condenserHg.pressure += dN2Hg * 0.4;
+
+      const dHgRes = (condenserHg.pressure - reserveTank.pressure) * 0.55 * dt;
+      condenserHg.pressure -= dHgRes * 0.3;
+      reserveTank.pressure += dHgRes * 0.3;
+
+      // 3. Clamp & classify each tank's independent pressure state
+      for (const tank of Object.values(this.tanks)) {
+        tank.pressure = MathUtils.clamp(tank.pressure, 5, 118);
+        this._classifyTank(tank);
+      }
+
+      // 4. Net tank-network pressure feedback into the U-Tube Manometer
+      const avgSupport = (blastTank.pressure + condenserHg.pressure) * 0.5;
+      this.manometerCouplingKpa = MathUtils.clamp((avgSupport - 54) * 0.16, -6, 8);
+    }
+  }
+
+  /* ============================================================================
    * 6B. CENTRALIZED GAME STATE MANAGER
    * ========================================================================== */
   const GameStateManager = {
@@ -883,10 +996,10 @@
           temperature: 680,
         },
         tankStates: {
-          blastTank: { level: 0.5, active: false },
-          reserveTank: { coolant: 1.0, active: false },
-          condenserN2: { pressure: 62, stable: true },
-          condenserHg: { pressure: 45, stable: true },
+          blastTank: { pressure: 56, safeMin: 35, safeMax: 85, state: 'SAFE', active: false },
+          condenserN2: { pressure: 58, safeMin: 40, safeMax: 82, state: 'SAFE', active: false },
+          condenserHg: { pressure: 48, safeMin: 28, safeMax: 88, state: 'SAFE', active: false },
+          reserveTank: { pressure: 50, safeMin: 30, safeMax: 78, state: 'SAFE', active: false },
         },
         activationCount: {
           bellows: 0,
@@ -967,14 +1080,15 @@
       stateObj.pressureValues.peak = sim.peakPressure;
       stateObj.pressureValues.temperature = sim.temperature;
 
-      stateObj.tankStates.blastTank.level = MathUtils.clamp(0.35 + sim.bellowsPower * 0.65, 0, 1);
-      stateObj.tankStates.blastTank.active = sim.bellowsPower > 0.2;
-      stateObj.tankStates.reserveTank.coolant = MathUtils.clamp(1 - sim.ventOpen * 0.35, 0.25, 1);
-      stateObj.tankStates.reserveTank.active = sim.ventOpen > 0.2;
-      stateObj.tankStates.condenserN2.pressure = MathUtils.clamp(60 + (sim.temperature - 680) * 0.05, 20, 120);
-      stateObj.tankStates.condenserN2.stable = sim.integrity > 30;
-      stateObj.tankStates.condenserHg.pressure = sim.manometer.mercuryKpa;
-      stateObj.tankStates.condenserHg.stable = sim.manometer.mercuryKpa < CONFIG.REDLINE_KPA;
+      for (const key of ['blastTank', 'condenserN2', 'condenserHg', 'reserveTank']) {
+        const src = sim.tankNetwork.tanks[key];
+        const dst = stateObj.tankStates[key];
+        dst.pressure = src.pressure;
+        dst.safeMin = src.safeMin;
+        dst.safeMax = src.safeMax;
+        dst.state = src.state;
+        dst.active = src.active;
+      }
 
       // Cooling & process timers
       if (sim.ventOpen > 0.2) {
@@ -1014,6 +1128,7 @@
       this.particles = particles;
       this.sound = sound;
       this.manometer = new ManometerModel();
+      this.tankNetwork = new TankNetwork();
       this.player = new WorkerPlayer();
       this.colliders = CONFIG.FOUNDRY_COLLIDERS.map((c) =>
         CollisionSystem.createBox(c.x, c.y, c.w, c.h, c.kind, c.label)
@@ -1112,6 +1227,7 @@
       this.statusColor = '#7ae582';
 
       this.manometer.reset();
+      this.tankNetwork.reset();
       this.player.reset();
       this.particles.clear();
       this.resetState(this.state);
@@ -1170,6 +1286,7 @@
           this.particles.spawnText(leak.x, leak.y - 24, 'SEALED +55', '#80ed99');
           this.player.triggerWorkAction(leak.x);
           this._recordActivation('leakSeals');
+          this.tankNetwork.onMechanismImpulse('leakSeal', 8);
           sealed = true;
           if (viaKey) break; // F seals one leak per press
         }
@@ -1184,6 +1301,14 @@
         // Gentle idle oscillation on title screen
         this.pressure = 48 + Math.sin(this.time * 1.1) * 10;
         this.manometer.update(dt, this.pressure);
+        this.tankNetwork.update(dt, {
+          manifoldPressure: this.pressure,
+          manometerKpa: this.manometer.mercuryKpa,
+          bellowsPower: 0.25,
+          ventOpen: 0,
+          trimDir: 0,
+          activeLeaks: 0,
+        });
         this.manometer.evaluatePressureState(this.pressure, this.targetCenter, this.currentBatch.bandWidth, true);
         this.player.update(dt, input, null, this.colliders, false);
         this.bellowsPower = 0.25 + 0.15 * Math.sin(this.time * 2);
@@ -1331,8 +1456,21 @@
       );
       this.peakPressure = Math.max(this.peakPressure, this.pressure);
 
-      // Update Molten-Slag Manometer columns (with player balance trim)
-      this.manometer.update(dt, this.pressure, trimDir);
+      // Update interconnected Tank Network and feed back into Molten-Slag Manometer
+      this.tankNetwork.update(dt, {
+        manifoldPressure: this.pressure,
+        manometerKpa: this.manometer.mercuryKpa,
+        bellowsPower: this.bellowsPower,
+        ventOpen: this.ventOpen,
+        trimDir,
+        activeLeaks,
+      });
+
+      this.manometer.update(
+        dt,
+        this.pressure + this.tankNetwork.manometerCouplingKpa,
+        trimDir
+      );
 
       // 6. Target Band, Pressure State (SAFE/WARNING/CRITICAL) & Integrity Evaluation
       const kpa = this.manometer.mercuryKpa;
@@ -1439,6 +1577,7 @@
         this.particles.spawnSpark(300, 360, '#ffd166', 24);
         this.particles.spawnText(300, 295, `INGOT CAST! +${bonus}`, '#ffd166');
         this.gameState.coolingTimers.slagQuench = 2.0;
+        this.tankNetwork.onMechanismImpulse('batchCast', 16);
       }
 
       // 9. Best Score & Game Over
@@ -1694,20 +1833,44 @@
         ctx.restore();
       };
 
-      // Background steam & coolant pipe network
-      drawPipe(60, 182, 378, 182, 12, '#323a48', '#58647a');
-      drawPipe(60, 182, 60, 270, 12, '#323a48', '#58647a');
+      const stateColorOf = (st) =>
+        st === 'CRITICAL' ? '#ff4d6d' : st === 'WARNING' ? '#ffb703' : '#7ae582';
+
+      // Background & interconnected tank pipe network
+      drawPipe(83, 182, 378, 182, 12, '#323a48', '#58647a');
+      drawPipe(83, 182, 83, 250, 12, '#323a48', '#58647a');
+      drawPipe(126, 312, 186, 312, 10, '#4a3826', '#8a663c'); // Blast Tank -> Crucible feed
       drawPipe(488, 146, 488, 360, 10, '#2a333f', '#4b5769');
       drawPipe(488, 360, 648, 360, 10, '#2a333f', '#4b5769');
-      drawPipe(686, 274, 686, 330, 12, '#4a3826', '#7d5f3e');
-      drawPipe(605, 286, 605, 456, 8, '#2b3340', '#4d5a6e');
-      drawPipe(535, 385, 535, 548, 9, '#2b3340', '#4d5a6e');
+      drawPipe(663, 274, 663, 308, 10, '#4a3826', '#7d5f3e'); // Manifold -> N2
+      drawPipe(711, 274, 711, 308, 10, '#4a3826', '#7d5f3e'); // Manifold -> HG
+      drawPipe(682, 356, 692, 356, 8, '#3d4759', '#6e7f99'); // N2 <-> HG crossover
+      drawPipe(730, 362, 760, 362, 10, '#5d4227', '#c5934c'); // HG -> U-Tube Manometer link!
+      drawPipe(692, 414, 692, 476, 8, '#2b3340', '#4d5a6e'); // Condensers -> Reserve Tank
+      drawPipe(605, 286, 605, 424, 8, '#2b3340', '#4d5a6e');
+      drawPipe(535, 360, 535, 464, 9, '#2b3340', '#4d5a6e');
+
+      // Animated pressure flow beads along interconnected pipes when mechanisms activate
+      const flowActive = this.sim.bellowsPower > 0.15 || this.sim.ventOpen > 0.15 || this.sim._activeTrimDir !== 0;
+      if (flowActive) {
+        const pulseColor = this.sim.bellowsPower > 0.15 ? '#ffb703' : this.sim.ventOpen > 0.15 ? '#4cc9f0' : '#7ae582';
+        ctx.fillStyle = pulseColor;
+        const tFlow = (this.sim.time * 1.8) % 1;
+        // Blast -> Crucible flow dot
+        ctx.beginPath();
+        ctx.arc(MathUtils.lerp(128, 184, tFlow), 312, 3, 0, Math.PI * 2);
+        ctx.fill();
+        // HG -> Manometer link flow dot
+        ctx.beginPath();
+        ctx.arc(MathUtils.lerp(730, 760, tFlow), 362, 3, 0, Math.PI * 2);
+        ctx.fill();
+      }
 
       // Handwheel shutoff valves on background pipes
-      for (const [vx, vy] of [[488, 224], [535, 424]]) {
+      for (const [vx, vy] of [[488, 224], [535, 410], [156, 312]]) {
         ctx.fillStyle = '#a63434';
         ctx.beginPath();
-        ctx.arc(vx, vy, 10, 0, Math.PI * 2);
+        ctx.arc(vx, vy, 9, 0, Math.PI * 2);
         ctx.fill();
         ctx.strokeStyle = '#1d1010';
         ctx.lineWidth = 2;
@@ -1715,14 +1878,18 @@
         ctx.strokeStyle = '#f28b82';
         ctx.lineWidth = 1.5;
         ctx.beginPath();
-        ctx.moveTo(vx - 7, vy);
-        ctx.lineTo(vx + 7, vy);
-        ctx.moveTo(vx, vy - 7);
-        ctx.lineTo(vx, vy + 7);
+        ctx.moveTo(vx - 6, vy);
+        ctx.lineTo(vx + 6, vy);
+        ctx.moveTo(vx, vy - 6);
+        ctx.lineTo(vx, vy + 6);
         ctx.stroke();
       }
 
-      // LEFT AIR-BLAST PRESSURE TANK (x=40..126, y=244..464)
+      const gs = this.sim.gameState;
+      const blast = gs.tankStates.blastTank;
+      const blastCol = stateColorOf(blast.state);
+
+      // LEFT AIR-BLAST PRESSURE TANK (x=40..126, y=244..468)
       const tx = 40;
       const ty = 244;
       const tw = 86;
@@ -1737,7 +1904,7 @@
       ctx.fillStyle = tankGrad;
       this._roundRect(ctx, tx, ty, tw, th, 36);
       ctx.fill();
-      ctx.strokeStyle = '#101318';
+      ctx.strokeStyle = blast.state === 'CRITICAL' ? '#ff4d6d' : '#101318';
       ctx.lineWidth = 2.5;
       ctx.stroke();
 
@@ -1758,32 +1925,64 @@
       ctx.fillRect(tx + 6, 484, 24, 6);
       ctx.fillRect(tx + tw - 30, 484, 24, 6);
 
-      // Tank stencil & mini dial
+      // Tank stencil + status LED
       ctx.fillStyle = '#d8b467';
       ctx.font = 'bold 10px Consolas, monospace';
       ctx.textAlign = 'center';
-      ctx.fillText('BLAST', tx + tw / 2, ty + 76);
-      ctx.fillText('TANK-01', tx + tw / 2, ty + 89);
+      ctx.fillText('BLAST-01', tx + tw / 2, ty + 74);
 
+      ctx.fillStyle = blastCol;
+      ctx.beginPath();
+      ctx.arc(tx + tw / 2, ty + 90, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Analog Dial Gauge
       ctx.fillStyle = '#11151c';
       ctx.beginPath();
-      ctx.arc(tx + tw / 2, ty + 150, 15, 0, Math.PI * 2);
+      ctx.arc(tx + 33, ty + 148, 15, 0, Math.PI * 2);
       ctx.fill();
       ctx.strokeStyle = '#b58942';
       ctx.lineWidth = 2;
       ctx.stroke();
-      const gs = this.sim.gameState;
-      const tAngle = -Math.PI * 0.8 + gs.tankStates.blastTank.level * Math.PI * 1.1;
-      ctx.strokeStyle = gs.tankStates.blastTank.active ? '#ffd166' : '#d4a359';
+      const bFrac = MathUtils.clamp(blast.pressure / 120, 0, 1);
+      const tAngle = -Math.PI * 0.8 + bFrac * Math.PI * 1.4;
+      ctx.strokeStyle = blastCol;
       ctx.lineWidth = 2;
       ctx.beginPath();
-      ctx.moveTo(tx + tw / 2, ty + 150);
-      ctx.lineTo(tx + tw / 2 + Math.cos(tAngle) * 10, ty + 150 + Math.sin(tAngle) * 10);
+      ctx.moveTo(tx + 33, ty + 148);
+      ctx.lineTo(tx + 33 + Math.cos(tAngle) * 10, ty + 148 + Math.sin(tAngle) * 10);
       ctx.stroke();
 
-      // TWIN AUXILIARY CONDENSER TANKS (x=644..730, y=310..414)
-      for (const [cx, label] of [[644, 'N2'], [692, 'HG']]) {
-        const tankInfo = label === 'N2' ? gs.tankStates.condenserN2 : gs.tankStates.condenserHg;
+      // Sight-glass pressure bar with Safe Range markers on Blast Tank
+      const sgX = tx + 58;
+      const sgY = ty + 126;
+      const sgH = 44;
+      ctx.fillStyle = '#0c1016';
+      ctx.fillRect(sgX, sgY, 10, sgH);
+      const bSafeTop = sgY + sgH * (1 - blast.safeMax / 120);
+      const bSafeBot = sgY + sgH * (1 - blast.safeMin / 120);
+      ctx.fillStyle = 'rgba(122, 229, 130, 0.25)';
+      ctx.fillRect(sgX, bSafeTop, 10, bSafeBot - bSafeTop);
+      const bFillH = sgH * bFrac;
+      ctx.fillStyle = blastCol;
+      ctx.fillRect(sgX + 2, sgY + sgH - bFillH, 6, bFillH);
+      ctx.strokeStyle = '#4c5769';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(sgX, sgY, 10, sgH);
+
+      // Numeric kPa readout on Blast Tank
+      ctx.fillStyle = blastCol;
+      ctx.font = 'bold 10px Consolas, monospace';
+      ctx.fillText(`${Math.round(blast.pressure)} kPa`, tx + tw / 2, ty + 202);
+
+      // TWIN AUXILIARY CONDENSER TANKS (N2 at x=644, HG at x=692)
+      for (const [cx, key, shortLabel] of [
+        [644, 'condenserN2', 'N2'],
+        [692, 'condenserHg', 'HG'],
+      ]) {
+        const tankInfo = gs.tankStates[key];
+        const tCol = stateColorOf(tankInfo.state);
+
         const cGrad = ctx.createLinearGradient(cx, 0, cx + 38, 0);
         cGrad.addColorStop(0, '#28313d');
         cGrad.addColorStop(0.35, '#59677b');
@@ -1791,22 +1990,43 @@
         ctx.fillStyle = cGrad;
         this._roundRect(ctx, cx, 310, 38, 104, 15);
         ctx.fill();
-        ctx.strokeStyle = '#11151b';
+        ctx.strokeStyle = tankInfo.state === 'CRITICAL' ? '#ff4d6d' : '#11151b';
         ctx.lineWidth = 2;
         ctx.stroke();
 
-        // Brass collar & warning stripe
+        // Brass collar & state LED
         ctx.fillStyle = '#b58441';
         ctx.fillRect(cx + 8, 302, 22, 10);
-        ctx.fillStyle = !tankInfo.stable
-          ? 'rgba(255, 77, 109, 0.85)'
-          : label === 'HG'
-            ? 'rgba(230, 57, 70, 0.65)'
-            : 'rgba(76, 201, 240, 0.55)';
-        ctx.fillRect(cx + 2, 338, 34, 8);
+        ctx.fillStyle = tCol;
+        ctx.beginPath();
+        ctx.arc(cx + 19, 323, 4, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Vertical sight-glass pressure bar with Safe Range bracket
+        const barX = cx + 14;
+        const barY = 334;
+        const barH = 44;
+        ctx.fillStyle = '#0b0e14';
+        ctx.fillRect(barX, barY, 10, barH);
+        const sTop = barY + barH * (1 - tankInfo.safeMax / 120);
+        const sBot = barY + barH * (1 - tankInfo.safeMin / 120);
+        ctx.fillStyle = 'rgba(122, 229, 130, 0.25)';
+        ctx.fillRect(barX, sTop, 10, sBot - sTop);
+        const fillH = barH * MathUtils.clamp(tankInfo.pressure / 120, 0, 1);
+        ctx.fillStyle = tCol;
+        ctx.fillRect(barX + 2, barY + barH - fillH, 6, fillH);
+        ctx.strokeStyle = '#3b4454';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(barX, barY, 10, barH);
+
+        // Label & numeric kPa
         ctx.fillStyle = '#e5dcc8';
         ctx.font = 'bold 10px Consolas, monospace';
-        ctx.fillText(label, cx + 19, 378);
+        ctx.textAlign = 'center';
+        ctx.fillText(shortLabel, cx + 19, 391);
+        ctx.fillStyle = tCol;
+        ctx.font = 'bold 9px Consolas, monospace';
+        ctx.fillText(`${Math.round(tankInfo.pressure)}`, cx + 19, 404);
       }
     }
 
@@ -2975,6 +3195,9 @@
 
     _drawReserveTankProp(ctx) {
       // Horizontal pressurized Reserve Coolant Tank on steel cradles (collider: x=668..716, y=492..516)
+      const res = this.sim.gameState.tankStates.reserveTank;
+      const resCol = res.state === 'CRITICAL' ? '#ff4d6d' : res.state === 'WARNING' ? '#ffb703' : '#7ae582';
+
       ctx.fillStyle = 'rgba(0,0,0,0.4)';
       ctx.beginPath();
       ctx.ellipse(692, 515, 25, 6, 0, 0, Math.PI * 2);
@@ -2993,15 +3216,36 @@
       ctx.fillStyle = cylGrad;
       this._roundRect(ctx, 668, 480, 48, 28, 12);
       ctx.fill();
-      ctx.strokeStyle = '#10141a';
+      ctx.strokeStyle = res.state === 'CRITICAL' ? '#ff4d6d' : '#10141a';
       ctx.lineWidth = 2;
       ctx.stroke();
 
-      // Brass pressure cap & hazard band
+      // Brass pressure cap & status LED
       ctx.fillStyle = '#b58441';
-      ctx.fillRect(688, 474, 10, 7);
-      ctx.fillStyle = 'rgba(76, 201, 240, 0.7)';
-      ctx.fillRect(679, 482, 6, 24);
+      ctx.fillRect(687, 474, 10, 7);
+      ctx.fillStyle = resCol;
+      ctx.beginPath();
+      ctx.arc(677, 488, 3, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Horizontal pressure bar with Safe Range bracket
+      const bx = 674;
+      const by = 496;
+      const bw = 36;
+      ctx.fillStyle = '#0a0d12';
+      ctx.fillRect(bx, by, bw, 6);
+      const sLeft = bx + bw * (res.safeMin / 120);
+      const sRight = bx + bw * (res.safeMax / 120);
+      ctx.fillStyle = 'rgba(122, 229, 130, 0.25)';
+      ctx.fillRect(sLeft, by, sRight - sLeft, 6);
+      ctx.fillStyle = resCol;
+      ctx.fillRect(bx, by + 1, bw * MathUtils.clamp(res.pressure / 120, 0, 1), 4);
+
+      // Numeric kPa readout
+      ctx.fillStyle = resCol;
+      ctx.font = 'bold 8px Consolas, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(`RES ${Math.round(res.pressure)}`, 695, 491);
     }
 
     _drawSupplyCrateProp(ctx) {
@@ -3667,6 +3911,7 @@
         (clicked && MathUtils.pointInRect(px, py, CONFIG.CONTROLS.trimZero))
       ) {
         this.sim.manometer.zeroTrim();
+        this.sim.tankNetwork.onMechanismImpulse('zeroTrim', 0);
         this.sound.playClang();
         return;
       }
