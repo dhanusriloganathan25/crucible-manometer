@@ -119,6 +119,13 @@
       { x: 702, y: 274 },
     ],
 
+    // Floor molten-slag overflow channels that gradually cool into solid crust obstacles
+    SLAG_CHANNELS: [
+      { id: 0, label: 'LEFT RUNNEL', x: 76, y: 516, w: 72, h: 16 },
+      { id: 1, label: 'CENTER RUNNEL', x: 468, y: 514, w: 68, h: 16 },
+      { id: 2, label: 'RIGHT RUNNEL', x: 642, y: 528, w: 64, h: 14 },
+    ],
+
     // Interactive brass control regions in logical space
     CONTROLS: {
       bellows: { x: 22, y: 586, w: 112, h: 86 },
@@ -1275,6 +1282,9 @@
           slagQuench: 0,
           leakSpawn: 8,
           reagentDrop: 3.2,
+          nextCrustCountdown: 0,
+          activeCrustCount: 0,
+          slagChannelTemp: 1080,
         },
         score: {
           current: 0,
@@ -1369,6 +1379,21 @@
       stateObj.coolingTimers.slagQuench = Math.max(0, stateObj.coolingTimers.slagQuench - dt);
       stateObj.coolingTimers.leakSpawn = Math.max(0, sim.leakSpawnCooldown);
       stateObj.coolingTimers.reagentDrop = Math.max(0, sim.reagentTimer);
+      let minCrustCd = Infinity;
+      let crustCount = 0;
+      let minTemp = 1080;
+      for (const ch of sim.slagChannels) {
+        if (ch.phase === 'COOLING') {
+          if (ch.countdown < minCrustCd) minCrustCd = ch.countdown;
+          if (ch.tempC < minTemp) minTemp = ch.tempC;
+        } else if (ch.phase === 'CRUST') {
+          crustCount += 1;
+          if (ch.tempC < minTemp) minTemp = ch.tempC;
+        }
+      }
+      stateObj.coolingTimers.nextCrustCountdown = minCrustCd === Infinity ? 0 : minCrustCd;
+      stateObj.coolingTimers.activeCrustCount = crustCount;
+      stateObj.coolingTimers.slagChannelTemp = minTemp;
 
       // Conveyor directions, smooth integrated offsets, & reversal countdown
       stateObj.conveyorDirections.upperFeed = sim.state === 'PAUSED' ? 0 : sim.conveyorDirection;
@@ -1443,6 +1468,25 @@
       );
       this.shuttleCartCollider.active = false;
       this.colliders.push(this.shuttleCartCollider);
+      this.slagChannels = CONFIG.SLAG_CHANNELS.map((slot) => {
+        const box = CollisionSystem.createBox(slot.x, slot.y, slot.w, slot.h, 'obstacle', 'SLAG CRUST');
+        box.active = false;
+        this.colliders.push(box);
+        return {
+          id: slot.id,
+          label: slot.label,
+          x: slot.x,
+          y: slot.y,
+          w: slot.w,
+          h: slot.h,
+          phase: 'DORMANT',
+          countdown: 0,
+          maxCountdown: 10,
+          crustTimer: 0,
+          tempC: 1080,
+          collider: box,
+        };
+      });
       this.showColliders = false;
 
       this.bestScore = this._loadBestScore();
@@ -1571,6 +1615,15 @@
       this.shuttleCart.x = 350;
       this.shuttleCartCollider.x = 350;
       this.shuttleCartCollider.active = false;
+      this.slagSpawnCooldown = 2.2;
+      this._slagNextIdx = 0;
+      for (const ch of this.slagChannels) {
+        ch.phase = 'DORMANT';
+        ch.countdown = 0;
+        ch.crustTimer = 0;
+        ch.tempC = 1080;
+        ch.collider.active = false;
+      }
 
       this.manometer.reset();
       this.tankNetwork.reset(0);
@@ -1605,6 +1658,15 @@
       this.shuttleCart.x = 350;
       this.shuttleCartCollider.x = 350;
       this.shuttleCartCollider.active = this.batchIndex >= 2;
+      this.slagSpawnCooldown = 2.2;
+      this._slagNextIdx = 0;
+      for (const ch of this.slagChannels) {
+        ch.phase = 'DORMANT';
+        ch.countdown = 0;
+        ch.crustTimer = 0;
+        ch.tempC = 1080;
+        ch.collider.active = false;
+      }
       for (const leak of this.leaks) {
         leak.active = false;
         leak.age = 0;
@@ -1735,6 +1797,35 @@
         }
       }
       return sealed;
+    }
+
+    breakCrustAt(lx, ly, viaKey = false) {
+      if (this.state !== 'PLAYING') return false;
+      for (const ch of this.slagChannels) {
+        if (ch.phase !== 'CRUST') continue;
+        const cx = ch.x + ch.w * 0.5;
+        const cy = ch.y + ch.h * 0.5;
+        const nearPlayer = MathUtils.dist(this.player.x, this.player.y, cx, cy) <= 58;
+        const hitClick =
+          !viaKey &&
+          lx >= ch.x - 10 &&
+          lx <= ch.x + ch.w + 10 &&
+          ly >= ch.y - 12 &&
+          ly <= ch.y + ch.h + 12;
+        if ((viaKey && nearPlayer) || hitClick) {
+          ch.phase = 'DORMANT';
+          ch.countdown = 0;
+          ch.crustTimer = 0;
+          ch.collider.active = false;
+          this.score += 35;
+          this.sound.playClang();
+          this.player.triggerWorkAction(cx);
+          this.particles.spawnSpark(cx, cy, '#ffd166', 12);
+          this.particles.spawnText(cx, cy - 16, 'CRUST CLEARED +35', '#ffd166');
+          return true;
+        }
+      }
+      return false;
     }
 
     update(dt, input) {
@@ -1956,6 +2047,112 @@
             this.sound.playLeakBurst();
             this.particles.spawnSpark(chosen.x, chosen.y, '#ff595e', 10);
             this.particles.spawnText(chosen.x, chosen.y - 26, 'PIPE LEAK!', '#ff758f');
+          }
+        }
+      }
+
+      // 4B. Active Cooling Molten-Slag Channels -> Solid Crust Obstacles
+      this.slagSpawnCooldown -= dt;
+      const maxActiveSlag = this.batchIndex === 0 ? 1 : 2;
+      const activeSlagCount = this.slagChannels.filter((c) => c.phase !== 'DORMANT').length;
+      if (this.slagSpawnCooldown <= 0 && activeSlagCount < maxActiveSlag) {
+        let chosen = null;
+        for (let tries = 0; tries < this.slagChannels.length; tries++) {
+          const cand = this.slagChannels[(this._slagNextIdx + tries) % this.slagChannels.length];
+          if (cand.phase === 'DORMANT') {
+            chosen = cand;
+            this._slagNextIdx = (this._slagNextIdx + tries + 1) % this.slagChannels.length;
+            break;
+          }
+        }
+        if (chosen) {
+          chosen.phase = 'COOLING';
+          chosen.maxCountdown = this.batchIndex === 0 ? 10.5 : Math.max(7.5, 9.5 - this.batchIndex * 0.4);
+          chosen.countdown = chosen.maxCountdown;
+          chosen.crustTimer = 0;
+          chosen.tempC = Math.max(980, this.temperature + 300);
+          chosen.collider.active = false;
+          this.slagSpawnCooldown = this.batchIndex === 0 ? 6.5 : 4.2;
+          this.particles.spawnText(
+            chosen.x + chosen.w * 0.5,
+            chosen.y - 12,
+            'MOLTEN SLAG COOLING',
+            '#ff9f1c'
+          );
+        }
+      }
+
+      for (const ch of this.slagChannels) {
+        if (ch.phase === 'COOLING') {
+          const coolRate =
+            1.0 +
+            (this.ventOpen > 0.25 ? 0.35 : 0) -
+            (this.bellowsPower > 0.25 ? 0.2 : 0);
+          const prevCd = ch.countdown;
+          ch.countdown = Math.max(0, ch.countdown - coolRate * dt);
+          const coolFrac = 1 - ch.countdown / Math.max(1, ch.maxCountdown);
+          ch.tempC = MathUtils.lerp(1100, 310, coolFrac);
+
+          if (coolFrac > 0.35) {
+            const steamChance = ch.countdown <= 3.5 ? 10 : 3.5;
+            if (Math.random() < dt * steamChance) {
+              this.particles.spawnSteam(
+                MathUtils.randRange(ch.x + 6, ch.x + ch.w - 6),
+                ch.y + 4,
+                MathUtils.randRange(-12, 12),
+                -46,
+                4.2
+              );
+            }
+          }
+
+          if (prevCd > 3.5 && ch.countdown <= 3.5) {
+            this.particles.spawnText(
+              ch.x + ch.w * 0.5,
+              ch.y - 12,
+              `CRUSTING ${ch.countdown.toFixed(1)}s`,
+              '#ffb703'
+            );
+          }
+
+          if (ch.countdown <= 0) {
+            ch.phase = 'CRUST';
+            ch.crustTimer = 11.5;
+            ch.tempC = 240;
+            ch.collider.active = true;
+            this.sound.playClang();
+            this.particles.spawnSteam(ch.x + ch.w * 0.5, ch.y + 4, 0, -68, 7);
+            this.particles.spawnSpark(ch.x + ch.w * 0.5, ch.y + ch.h * 0.5, '#ff7b29', 8);
+            this.particles.spawnText(ch.x + ch.w * 0.5, ch.y - 14, 'SLAG CRUSTED!', '#ffd166');
+
+            // Fair repositioning if player was standing on channel at solidification moment
+            if (CollisionSystem.intersects(this.player.getBounds(), ch.collider)) {
+              const pBox = this.player.getBounds();
+              const withoutSelf = this.colliders.filter((c) => c !== ch.collider);
+              const preferUp = ch.y >= 522 || pBox.y + pBox.h * 0.5 < ch.y + ch.h * 0.5;
+              const dyFirst = preferUp
+                ? -(pBox.y + pBox.h - ch.y + 4)
+                : ch.y + ch.h - pBox.y + 4;
+              CollisionSystem.resolveMovement(this.player, 0, dyFirst, withoutSelf);
+              if (CollisionSystem.intersects(this.player.getBounds(), ch.collider)) {
+                CollisionSystem.resolveMovement(this.player, 0, -dyFirst * 1.4, withoutSelf);
+              }
+              if (CollisionSystem.intersects(this.player.getBounds(), ch.collider)) {
+                const dxSide = pBox.x + pBox.w * 0.5 < ch.x + ch.w * 0.5 ? -36 : 36;
+                CollisionSystem.resolveMovement(this.player, dxSide, 0, withoutSelf);
+              }
+              this.player.x = MathUtils.clamp(this.player.x, CONFIG.PLAYER.MIN_X, CONFIG.PLAYER.MAX_X);
+              this.player.y = MathUtils.clamp(this.player.y, CONFIG.PLAYER.MIN_Y, CONFIG.PLAYER.MAX_Y);
+            }
+          }
+        } else if (ch.phase === 'CRUST') {
+          const meltRate = 1.0 + (this.bellowsPower > 0.3 ? 0.35 : 0);
+          ch.crustTimer -= meltRate * dt;
+          ch.tempC = MathUtils.lerp(ch.tempC, 210, Math.min(1, dt * 1.4));
+          if (ch.crustTimer <= 0) {
+            ch.phase = 'DORMANT';
+            ch.collider.active = false;
+            this.particles.spawnSteam(ch.x + ch.w * 0.5, ch.y + 4, 0, -35, 4);
           }
         }
       }
@@ -3012,6 +3209,9 @@
         ctx.fillText(sRev ? '<< SHUTTLE' : 'SHUTTLE >>', 302, 542);
       }
 
+      // Floor Molten-Slag Runnel Channels (recessed liquid/cooling phases before hardening into 2.5D crusts)
+      this._drawFloorSlagChannels(ctx);
+
       // Front steel edge beam & hazard trim (y=544..558)
       ctx.fillStyle = '#2b323f';
       ctx.fillRect(18, 544, 736, 14);
@@ -3046,29 +3246,33 @@
       ctx.fillStyle = '#120b09';
       ctx.fillRect(trenchX, trenchY, trenchW, trenchH);
 
-      // Flowing molten slag gradient
+      // Flowing molten slag gradient responsive to foundry temperature & quench cooling
+      const trenchHeat = MathUtils.clamp((this.sim.temperature - 420) / 560, 0.18, 1);
+      const quenchChill = MathUtils.clamp(this.sim.gameState.coolingTimers.slagQuench / 2.0, 0, 1);
+      const effectiveHeat = Math.max(0.15, trenchHeat - quenchChill * 0.45);
       const slagGrad = ctx.createLinearGradient(0, trenchY, 0, trenchY + trenchH);
-      slagGrad.addColorStop(0, '#ff9f1c');
-      slagGrad.addColorStop(0.45, '#ff5400');
-      slagGrad.addColorStop(1, '#8c1d04');
+      slagGrad.addColorStop(0, effectiveHeat > 0.65 ? '#ff9f1c' : '#d45a1e');
+      slagGrad.addColorStop(0.45, effectiveHeat > 0.5 ? '#ff5400' : '#9c2d14');
+      slagGrad.addColorStop(1, '#541208');
       ctx.fillStyle = slagGrad;
       ctx.fillRect(trenchX + 2, trenchY + 4, trenchW - 4, trenchH - 6);
 
-      // Animated bright magma ripples & cooling slag crusts
+      // Animated bright magma ripples & cooling slag crusts scaled by thermal state
       ctx.save();
       ctx.beginPath();
       ctx.rect(trenchX + 2, trenchY + 4, trenchW - 4, trenchH - 6);
       ctx.clip();
-      const flow = (this.sim.time * 44) % 80;
+      const flow = (this.sim.time * (26 + effectiveHeat * 24)) % 80;
       for (let rx = trenchX - 80 + flow; rx < trenchX + trenchW; rx += 80) {
-        ctx.fillStyle = 'rgba(255, 240, 160, 0.52)';
+        ctx.fillStyle = `rgba(255, 240, 160, ${0.22 + effectiveHeat * 0.36})`;
         ctx.beginPath();
         ctx.ellipse(rx + 22, trenchY + 11, 18, 3, 0, 0, Math.PI * 2);
         ctx.fill();
 
-        ctx.fillStyle = 'rgba(46, 18, 10, 0.72)';
+        const crustScale = 1 + (1 - effectiveHeat) * 0.65;
+        ctx.fillStyle = `rgba(38, 22, 18, ${0.58 + (1 - effectiveHeat) * 0.34})`;
         ctx.beginPath();
-        ctx.ellipse(rx + 56, trenchY + 13, 14, 4, 0, 0, Math.PI * 2);
+        ctx.ellipse(rx + 56, trenchY + 13, 14 * crustScale, 4, 0, 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.restore();
@@ -3081,6 +3285,77 @@
       ctx.strokeStyle = '#14171e';
       ctx.lineWidth = 2;
       ctx.strokeRect(trenchX, trenchY, trenchW, trenchH);
+    }
+
+    _drawFloorSlagChannels(ctx) {
+      for (const ch of this.sim.slagChannels) {
+        // Recessed iron runnel trough base
+        ctx.fillStyle = '#141820';
+        this._roundRect(ctx, ch.x, ch.y, ch.w, ch.h, 4);
+        ctx.fill();
+        ctx.strokeStyle = '#2c3442';
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+
+        if (ch.phase === 'DORMANT') {
+          ctx.strokeStyle = '#242b36';
+          ctx.lineWidth = 1.5;
+          for (let gx = ch.x + 10; gx < ch.x + ch.w - 6; gx += 12) {
+            ctx.beginPath();
+            ctx.moveTo(gx, ch.y + 3);
+            ctx.lineTo(gx, ch.y + ch.h - 3);
+            ctx.stroke();
+          }
+          continue;
+        }
+
+        if (ch.phase === 'COOLING') {
+          const heatT = MathUtils.clamp((ch.tempC - 260) / 840, 0, 1);
+          const warn = ch.countdown <= 3.5;
+          const pulse = warn ? 0.55 + 0.45 * Math.sin(this.sim.time * 16) : 0;
+
+          // Temperature-shifted magma fill (gold-orange -> crimson -> cooling purple-ash)
+          const r = Math.round(MathUtils.lerp(95, 255, heatT));
+          const g = Math.round(MathUtils.lerp(42, 165, heatT * heatT));
+          const b = Math.round(MathUtils.lerp(56, 26, heatT));
+          ctx.fillStyle = `rgb(${r}, ${g}, ${b})`;
+          this._roundRect(ctx, ch.x + 2, ch.y + 2, ch.w - 4, ch.h - 4, 3);
+          ctx.fill();
+
+          // Creeping dark crust plates narrowing inward as temperature drops
+          ctx.save();
+          this._roundRect(ctx, ch.x + 2, ch.y + 2, ch.w - 4, ch.h - 4, 3);
+          ctx.clip();
+          const crustWidth = (1 - heatT) * (ch.w * 0.36);
+          ctx.fillStyle = '#33292f';
+          ctx.fillRect(ch.x, ch.y, crustWidth, ch.h);
+          ctx.fillRect(ch.x + ch.w - crustWidth, ch.y, crustWidth, ch.h);
+
+          // Glowing liquid shimmer along remaining hot core
+          const shimmerX = ch.x + ((this.sim.time * 28 * heatT) % ch.w);
+          ctx.fillStyle = `rgba(255, 240, 175, ${0.15 + heatT * 0.55})`;
+          ctx.fillRect(shimmerX - 8, ch.y + 5, 16, ch.h - 10);
+          ctx.restore();
+
+          // Timed warning rim & countdown pill above cooling channel
+          ctx.strokeStyle = warn ? `rgba(255, 183, 3, ${pulse})` : '#ff7b29';
+          ctx.lineWidth = warn ? 2.2 : 1.3;
+          this._roundRect(ctx, ch.x - 1, ch.y - 1, ch.w + 2, ch.h + 2, 4);
+          ctx.stroke();
+
+          const cx = ch.x + ch.w * 0.5;
+          ctx.fillStyle = warn ? 'rgba(64, 24, 12, 0.92)' : 'rgba(13, 17, 23, 0.88)';
+          this._roundRect(ctx, cx - 34, ch.y - 14, 68, 12, 3);
+          ctx.fill();
+          ctx.strokeStyle = warn ? '#ffb703' : '#7d4e2d';
+          ctx.lineWidth = 1;
+          ctx.stroke();
+          ctx.fillStyle = warn ? '#ffd166' : '#ff9f1c';
+          ctx.font = 'bold 8px Consolas, monospace';
+          ctx.textAlign = 'center';
+          ctx.fillText(`${Math.round(ch.tempC)}°C · ${ch.countdown.toFixed(1)}s`, cx, ch.y - 5);
+        }
+      }
     }
 
     _drawWarningLights(ctx) {
@@ -4196,9 +4471,64 @@
           draw: () => this._drawShuttleCartProp(ctx),
         });
       }
+      for (const ch of this.sim.slagChannels) {
+        if (ch.phase === 'CRUST') {
+          items.push({
+            bottomY: ch.y + ch.h,
+            draw: () => this._drawSlagCrustProp(ctx, ch),
+          });
+        }
+      }
       items.sort((a, b) => a.bottomY - b.bottomY);
       for (const item of items) {
         item.draw();
+      }
+    }
+
+    _drawSlagCrustProp(ctx, ch) {
+      const hover =
+        this.input.pointer.x >= ch.x - 10 &&
+        this.input.pointer.x <= ch.x + ch.w + 10 &&
+        this.input.pointer.y >= ch.y - 12 &&
+        this.input.pointer.y <= ch.y + ch.h + 12;
+
+      // Shadow under solid basalt crust
+      ctx.fillStyle = 'rgba(0,0,0,0.45)';
+      this._roundRect(ctx, ch.x - 1, ch.y + 2, ch.w + 2, ch.h + 1, 4);
+      ctx.fill();
+
+      // Solidified jagged obsidian/basalt crust obstacle
+      const rockGrad = ctx.createLinearGradient(0, ch.y - 6, 0, ch.y + ch.h);
+      rockGrad.addColorStop(0, '#483f47');
+      rockGrad.addColorStop(0.55, '#2b252c');
+      rockGrad.addColorStop(1, '#19151b');
+      ctx.fillStyle = rockGrad;
+      this._roundRect(ctx, ch.x, ch.y - 5, ch.w, ch.h + 5, 4);
+      ctx.fill();
+      ctx.strokeStyle = hover ? '#ffd166' : '#6e4e42';
+      ctx.lineWidth = hover ? 2 : 1.5;
+      ctx.stroke();
+
+      // Cooling internal crack lines & dim ember veins
+      ctx.strokeStyle = ch.crustTimer < 3 ? '#6b5349' : '#c44d1d';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(ch.x + 8, ch.y + 3);
+      ctx.lineTo(ch.x + ch.w * 0.38, ch.y + ch.h * 0.55);
+      ctx.lineTo(ch.x + ch.w * 0.66, ch.y + 1);
+      ctx.lineTo(ch.x + ch.w - 8, ch.y + ch.h - 4);
+      ctx.stroke();
+
+      // Compact CRUST status tag & break hint when player is nearby or hovering
+      const near = MathUtils.dist(this.sim.player.x, this.sim.player.y, ch.x + ch.w * 0.5, ch.y + ch.h * 0.5) <= 58;
+      if (near || hover) {
+        ctx.fillStyle = 'rgba(13, 17, 23, 0.9)';
+        this._roundRect(ctx, ch.x + ch.w * 0.5 - 30, ch.y - 18, 60, 12, 3);
+        ctx.fill();
+        ctx.fillStyle = '#ffd166';
+        ctx.font = 'bold 8px Consolas, monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(`[F] BREAK`, ch.x + ch.w * 0.5, ch.y - 9);
       }
     }
 
@@ -5328,15 +5658,15 @@
         }
       }
 
-      // Active gameplay discrete actions: Seal Leaks ([F] / [E] or clicking leak or seal button)
+      // Active gameplay discrete actions: Seal Leaks or Break Cooled Slag Crusts ([F] / [E] / Click)
       if (this.input.consumeKeyPress('KeyF')) {
-        const sealed = this.sim.sealLeakAt(0, 0, true);
-        if (!sealed) {
+        const acted = this.sim.sealLeakAt(0, 0, true) || this.sim.breakCrustAt(0, 0, true);
+        if (!acted) {
           this.sim.player.triggerWorkAction();
         }
       } else if (this.input.consumeKeyPress('KeyE') && this.sim.player.x >= 245) {
-        const sealed = this.sim.sealLeakAt(0, 0, true);
-        if (!sealed) {
+        const acted = this.sim.sealLeakAt(0, 0, true) || this.sim.breakCrustAt(0, 0, true);
+        if (!acted) {
           // Contextual [E] near right-side tanks toggles nearest valve V2/V3
           if (this.sim.player.x > 610) {
             this.sim.toggleValve(this.sim.player.y < 510 ? 'v2' : 'v3');
@@ -5348,7 +5678,7 @@
         if (MathUtils.pointInRect(px, py, CONFIG.CONTROLS.seal)) {
           this.sim.sealLeakAt(0, 0, true);
         } else {
-          this.sim.sealLeakAt(px, py, false);
+          this.sim.sealLeakAt(px, py, false) || this.sim.breakCrustAt(px, py, false);
         }
       }
     }
