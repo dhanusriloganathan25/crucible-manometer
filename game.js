@@ -107,6 +107,9 @@
       bellows: { x: 105, y: 586, w: 190, h: 86 },
       vent: { x: 325, y: 586, w: 190, h: 86 },
       seal: { x: 545, y: 586, w: 155, h: 86 },
+      trimUp: { x: 1124, y: 294, w: 100, h: 48 },
+      trimDown: { x: 1124, y: 456, w: 100, h: 48 },
+      trimZero: { x: 1124, y: 514, w: 100, h: 32 },
       mute: { x: 1214, y: 20, w: 46, h: 36 },
       pause: { x: 1158, y: 20, w: 46, h: 36 },
     },
@@ -622,6 +625,17 @@
         MathUtils.pointInRect(this.pointer.x, this.pointer.y, CONFIG.CONTROLS.vent);
       return key || ptr;
     }
+
+    getManometerTrimInput() {
+      let dir = 0;
+      if (this.keys.has('KeyX') || this.keys.has('KeyL')) dir += 1;
+      if (this.keys.has('KeyZ') || this.keys.has('KeyJ')) dir -= 1;
+      if (this.pointer.down) {
+        if (MathUtils.pointInRect(this.pointer.x, this.pointer.y, CONFIG.CONTROLS.trimUp)) dir += 1;
+        if (MathUtils.pointInRect(this.pointer.x, this.pointer.y, CONFIG.CONTROLS.trimDown)) dir -= 1;
+      }
+      return MathUtils.clamp(dir, -1, 1);
+    }
   }
 
   /* ============================================================================
@@ -753,11 +767,31 @@
       this.velocity = 0;
       this.dialKpa = 45;
       this.sloshWave = 0;
+      this.balanceTrimKpa = 0;
+      this.deltaP = -15;
     }
 
-    update(dt, truePressure) {
-      // Damped harmonic oscillator tracking crucible pressure
-      const diff = truePressure - this.mercuryKpa;
+    zeroTrim() {
+      this.balanceTrimKpa = 0;
+    }
+
+    update(dt, truePressure, trimDir = 0) {
+      if (trimDir !== 0) {
+        this.balanceTrimKpa = MathUtils.clamp(
+          this.balanceTrimKpa + trimDir * 28 * dt,
+          -25,
+          25
+        );
+      }
+
+      const effectiveTarget = MathUtils.clamp(
+        truePressure + this.balanceTrimKpa,
+        CONFIG.PRESSURE_MIN,
+        CONFIG.PRESSURE_MAX
+      );
+
+      // Damped harmonic oscillator tracking molten-slag column equilibrium
+      const diff = effectiveTarget - this.mercuryKpa;
       const accel =
         CONFIG.MERCURY_STIFFNESS * diff -
         CONFIG.MERCURY_DAMPING * this.velocity;
@@ -769,7 +803,10 @@
         CONFIG.PRESSURE_MAX
       );
 
-      // Analog Bourdon gauge needle reacts fast with tiny jitter
+      // Signed pressure difference between left (crucible) and right (reference) columns
+      this.deltaP = this.mercuryKpa - 60;
+
+      // Analog Bourdon gauge needle reacts fast to raw manifold pressure
       this.dialKpa = MathUtils.lerp(this.dialKpa, truePressure, Math.min(1, dt * 14));
       this.sloshWave = MathUtils.lerp(this.sloshWave, this.velocity * 0.25, Math.min(1, dt * 10));
     }
@@ -794,6 +831,8 @@
           current: 46,
           mercury: 45,
           dial: 45,
+          balanceTrim: 0,
+          deltaP: -15,
           targetCenter: 50,
           bandMin: 39,
           bandMax: 61,
@@ -873,6 +912,8 @@
       stateObj.pressureValues.current = sim.pressure;
       stateObj.pressureValues.mercury = sim.manometer.mercuryKpa;
       stateObj.pressureValues.dial = sim.manometer.dialKpa;
+      stateObj.pressureValues.balanceTrim = sim.manometer.balanceTrimKpa;
+      stateObj.pressureValues.deltaP = sim.manometer.deltaP;
       stateObj.pressureValues.targetCenter = sim.targetCenter;
       stateObj.pressureValues.bandMin = sim.targetCenter - halfBand;
       stateObj.pressureValues.bandMax = sim.targetCenter + halfBand;
@@ -995,6 +1036,7 @@
       this.ventOpen = 0;
       this.shake = 0;
       this.peakPressure = 46;
+      this._activeTrimDir = 0;
 
       this.targetCenter = 50;
       this.targetPhase = 0;
@@ -1118,9 +1160,11 @@
       // 0. Update Playable Maintenance Worker (WASD / Arrow movement + AABB collisions)
       this.player.update(dt, input, this.particles, this.colliders, true);
 
-      // 1. Controls: Bellows & Vent (and edge-triggered activation counting)
+      // 1. Controls: Bellows, Vent & Manometer Liquid Balance Trim
       const holdingBellows = input.isHoldingBellows(this.player);
       const holdingVent = input.isHoldingVent();
+      const trimDir = input.getManometerTrimInput();
+      this._activeTrimDir = trimDir;
 
       if (holdingBellows && !this._wasHoldingBellows) {
         this._recordActivation('bellows');
@@ -1239,8 +1283,8 @@
       );
       this.peakPressure = Math.max(this.peakPressure, this.pressure);
 
-      // Update Manometer Mercury column
-      this.manometer.update(dt, this.pressure);
+      // Update Molten-Slag Manometer columns (with player balance trim)
+      this.manometer.update(dt, this.pressure, trimDir);
 
       // 6. Target Band & Integrity Evaluation
       const kpa = this.manometer.mercuryKpa;
@@ -1250,7 +1294,7 @@
       this.inZone = deltaFromTarget <= halfBand;
       this.inCore = deltaFromTarget <= halfBand * 0.35;
 
-      const overpressure = kpa >= CONFIG.REDLINE_KPA;
+      const overpressure = Math.max(this.pressure, kpa) >= CONFIG.REDLINE_KPA;
       const underpressure = kpa <= CONFIG.STALL_KPA;
 
       if (this.inZone) {
@@ -2354,12 +2398,12 @@
       ctx.fillStyle = '#e6c27a';
       ctx.font = 'bold 14px Consolas, monospace';
       ctx.textAlign = 'center';
-      ctx.fillText('U-TUBE MERCURY MANOMETER', boardX + boardW / 2, boardY + 28);
+      ctx.fillText('MOLTEN-SLAG U-TUBE MANOMETER', boardX + boardW / 2, boardY + 28);
 
-      // Geometry of the U-Tube (sized cleanly above the bottom readout panel)
-      const leftX = 855;
-      const rightX = 1025;
-      const tubeTopY = 160;
+      // Geometry of the U-Tube (sized cleanly between header/pipes and bottom readout panel)
+      const leftX = 836;
+      const rightX = 1004;
+      const tubeTopY = 172;
       const tubeBottomY = 486;
       const tubeRadius = 17;
       const uBendCenterX = (leftX + rightX) * 0.5;
@@ -2368,6 +2412,8 @@
       // Map 0..120 kPa -> vertical Y along limbs
       // Higher pressure pushes left limb DOWN and right limb UP!
       const kpa = this.sim.manometer.mercuryKpa;
+      const deltaP = this.sim.manometer.deltaP;
+      const trimKpa = this.sim.manometer.balanceTrimKpa;
       const slosh = this.sim.manometer.sloshWave;
       const kpaToY = (val) => {
         const t = MathUtils.clamp(val / CONFIG.PRESSURE_MAX, 0, 1);
@@ -2375,9 +2421,42 @@
       };
 
       const rightSurfaceY = kpaToY(kpa) + slosh;
-      // Conservation of mercury volume: left shifts opposite from neutral midpoint
+      // Conservation of molten-slag volume: left shifts opposite from neutral midpoint
       const midY = (tubeTopY + 18 + tubeBottomY - 12) * 0.5;
       const leftSurfaceY = MathUtils.clamp(2 * midY - rightSurfaceY, tubeTopY + 18, tubeBottomY - 6);
+
+      // Connecting brass pressure-feed pipe from manifold (x=760, y=274) into top of Left Column
+      ctx.strokeStyle = '#9c6e3b';
+      ctx.lineWidth = 8;
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(boardX, 274);
+      ctx.lineTo(790, 274);
+      ctx.lineTo(790, 144);
+      ctx.lineTo(leftX, 144);
+      ctx.lineTo(leftX, tubeTopY - 6);
+      ctx.stroke();
+
+      // Connecting trim manifold pipe from right column top cap to interactive Trim Piston panel
+      ctx.strokeStyle = '#7d5f3e';
+      ctx.lineWidth = 6;
+      ctx.beginPath();
+      ctx.moveTo(rightX, tubeTopY - 6);
+      ctx.lineTo(rightX, 144);
+      ctx.lineTo(1174, 144);
+      ctx.lineTo(1174, 160);
+      ctx.stroke();
+
+      // Animated Brass Counterweight / Trim Piston inside top of Right Limb
+      const pistonOffset = (-trimKpa / 25) * 12;
+      const pistonY = tubeTopY - 2 + pistonOffset;
+      ctx.fillStyle = '#c5934c';
+      ctx.fillRect(rightX - 3, 144, 6, pistonY - 144);
+      ctx.fillStyle = '#e6c27a';
+      ctx.fillRect(rightX - 10, pistonY, 20, 7);
+      ctx.strokeStyle = '#2d1e0d';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(rightX - 10, pistonY, 20, 7);
 
       // Draw Target Pressure Band behind Right Limb
       const batch = this.sim.currentBatch;
@@ -2389,7 +2468,7 @@
       ctx.fillStyle = this.sim.inZone
         ? 'rgba(122, 229, 130, 0.25)'
         : 'rgba(122, 229, 130, 0.12)';
-      this._roundRect(ctx, rightX - 42, bandTopY, 84, Math.max(8, bandBotY - bandTopY), 6);
+      this._roundRect(ctx, rightX - 38, bandTopY, 76, Math.max(8, bandBotY - bandTopY), 6);
       ctx.fill();
       ctx.strokeStyle = this.sim.inZone ? '#7ae582' : '#4a8c57';
       ctx.lineWidth = 2;
@@ -2399,19 +2478,19 @@
       ctx.fillStyle = this.sim.inCore
         ? 'rgba(255, 209, 102, 0.48)'
         : 'rgba(255, 209, 102, 0.24)';
-      ctx.fillRect(rightX - 38, coreTopY, 76, Math.max(4, coreBotY - coreTopY));
+      ctx.fillRect(rightX - 34, coreTopY, 68, Math.max(4, coreBotY - coreTopY));
 
       // Redline & Stall markers on right scale
       const redY = kpaToY(CONFIG.REDLINE_KPA);
       const stallY = kpaToY(CONFIG.STALL_KPA);
 
       ctx.fillStyle = 'rgba(230, 57, 70, 0.16)';
-      ctx.fillRect(rightX + 30, tubeTopY + 12, 60, redY - (tubeTopY + 12));
+      ctx.fillRect(rightX + 26, tubeTopY + 12, 46, redY - (tubeTopY + 12));
       ctx.fillStyle = 'rgba(76, 201, 240, 0.14)';
-      ctx.fillRect(rightX + 30, stallY, 60, tubeBottomY - 18 - stallY);
+      ctx.fillRect(rightX + 26, stallY, 46, tubeBottomY - 18 - stallY);
 
       // Scale Ticks (0 to 120 kPa)
-      ctx.font = '11px Consolas, monospace';
+      ctx.font = '10px Consolas, monospace';
       ctx.textAlign = 'left';
       for (let v = 0; v <= 120; v += 10) {
         const ty = kpaToY(v);
@@ -2419,19 +2498,26 @@
         ctx.strokeStyle = v >= CONFIG.REDLINE_KPA ? '#ff5c6c' : v <= CONFIG.STALL_KPA ? '#4cc9f0' : '#9aa4b2';
         ctx.lineWidth = major ? 2 : 1;
         ctx.beginPath();
-        ctx.moveTo(rightX + 26, ty);
-        ctx.lineTo(rightX + (major ? 40 : 34), ty);
+        ctx.moveTo(rightX + 22, ty);
+        ctx.lineTo(rightX + (major ? 35 : 29), ty);
         ctx.stroke();
 
         if (major) {
           ctx.fillStyle = v >= CONFIG.REDLINE_KPA ? '#ff8592' : '#d5ccb8';
-          ctx.fillText(`${v}`, rightX + 44, ty + 4);
+          ctx.fillText(`${v}`, rightX + 38, ty + 3.5);
         }
       }
 
+      // Column labels tucked cleanly in the collar gap
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#d5ccb8';
+      ctx.font = 'bold 10px Consolas, monospace';
+      ctx.fillText('CRUCIBLE (L)', leftX, tubeTopY - 11);
+      ctx.fillText('BALANCE (R)', rightX, tubeTopY - 11);
+
       // Draw Glass U-Tube Cavity (dark interior)
       ctx.lineCap = 'round';
-      ctx.strokeStyle = '#0c1016';
+      ctx.strokeStyle = '#0c0d12';
       ctx.lineWidth = tubeRadius * 2;
       ctx.beginPath();
       ctx.moveTo(leftX, tubeTopY);
@@ -2440,15 +2526,22 @@
       ctx.lineTo(rightX, tubeTopY);
       ctx.stroke();
 
-      // Liquid Mercury Fill inside U-Tube
-      const hgGrad = ctx.createLinearGradient(leftX - tubeRadius, 0, rightX + tubeRadius, 0);
-      hgGrad.addColorStop(0, '#788496');
-      hgGrad.addColorStop(0.25, '#e2e9f2');
-      hgGrad.addColorStop(0.5, '#95a3b8');
-      hgGrad.addColorStop(0.75, '#f0f5fa');
-      hgGrad.addColorStop(1, '#6f7c8e');
+      // Ambient molten radiance behind U-tube
+      const slagGlow = ctx.createRadialGradient(uBendCenterX, 390, 20, uBendCenterX, 390, 175);
+      slagGlow.addColorStop(0, 'rgba(255, 110, 24, 0.22)');
+      slagGlow.addColorStop(1, 'rgba(255, 110, 24, 0)');
+      ctx.fillStyle = slagGlow;
+      ctx.fillRect(leftX - 40, tubeTopY, rightX - leftX + 80, tubeBottomY - tubeTopY + 105);
 
-      ctx.strokeStyle = hgGrad;
+      // Animated Molten-Slag Liquid Fill inside U-Tube
+      const slagGrad = ctx.createLinearGradient(leftX - tubeRadius, 0, rightX + tubeRadius, 0);
+      slagGrad.addColorStop(0, '#8f1d06');
+      slagGrad.addColorStop(0.18, '#ff5400');
+      slagGrad.addColorStop(0.5, '#ff9f1c');
+      slagGrad.addColorStop(0.82, '#ff5400');
+      slagGrad.addColorStop(1, '#7a1504');
+
+      ctx.strokeStyle = slagGrad;
       ctx.lineWidth = tubeRadius * 1.48;
       ctx.lineCap = 'butt';
       ctx.beginPath();
@@ -2458,19 +2551,67 @@
       ctx.lineTo(rightX, rightSurfaceY);
       ctx.stroke();
 
-      // Bright Mercury Meniscus Caps
+      // Animated rising incandescent slag bubbles & shimmer inside both columns
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(leftX - tubeRadius * 0.72, leftSurfaceY + 4, tubeRadius * 1.44, tubeBottomY - leftSurfaceY);
+      ctx.rect(rightX - tubeRadius * 0.72, rightSurfaceY + 4, tubeRadius * 1.44, tubeBottomY - rightSurfaceY);
+      ctx.clip();
+
+      for (let i = 0; i < 6; i++) {
+        const phaseL = (this.sim.time * (0.45 + i * 0.08) + i * 0.37) % 1;
+        const bxL = leftX + Math.sin(this.sim.time * 3 + i * 2) * 5;
+        const byL = MathUtils.lerp(tubeBottomY, leftSurfaceY + 6, phaseL);
+        ctx.fillStyle = 'rgba(255, 243, 176, 0.65)';
+        ctx.beginPath();
+        ctx.arc(bxL, byL, 2.2 + (i % 2), 0, Math.PI * 2);
+        ctx.fill();
+
+        const phaseR = (this.sim.time * (0.5 + i * 0.07) + i * 0.53) % 1;
+        const bxR = rightX + Math.cos(this.sim.time * 2.8 + i * 1.7) * 5;
+        const byR = MathUtils.lerp(tubeBottomY, rightSurfaceY + 6, phaseR);
+        ctx.beginPath();
+        ctx.arc(bxR, byR, 2.2 + ((i + 1) % 2), 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+
+      // Animated U-bend molten flow indicator chevrons when fluid surges
+      const flowSpeed = this.sim.manometer.velocity;
+      const flowAlpha = MathUtils.clamp(Math.abs(flowSpeed) / 22, 0.18, 0.85);
+      const flowDir = flowSpeed >= 0 ? 1 : -1;
+      const flowShift = ((this.sim.time * 26 * flowDir) % 24 + 24) % 24;
+      ctx.save();
+      ctx.strokeStyle = `rgba(255, 240, 175, ${flowAlpha})`;
+      ctx.lineWidth = 2;
+      for (let ox = -24 + flowShift; ox <= 24; ox += 24) {
+        const cx = uBendCenterX + ox;
+        const cy = tubeBottomY + uBendRadius - 2;
+        ctx.beginPath();
+        ctx.moveTo(cx - 4 * flowDir, cy - 4);
+        ctx.lineTo(cx + 3 * flowDir, cy);
+        ctx.lineTo(cx - 4 * flowDir, cy + 4);
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      // Glowing Incandescent Molten Meniscus Caps
       for (const [mx, my] of [
         [leftX, leftSurfaceY],
         [rightX, rightSurfaceY],
       ]) {
-        ctx.fillStyle = '#ffffff';
+        const wave = Math.sin(this.sim.time * 8 + mx) * 1.4;
+        ctx.fillStyle = '#fff3b0';
         ctx.beginPath();
-        ctx.ellipse(mx, my, tubeRadius * 0.72, 4, 0, 0, Math.PI * 2);
+        ctx.ellipse(mx, my + wave * 0.35, tubeRadius * 0.72, 4.2, 0, 0, Math.PI * 2);
         ctx.fill();
+        ctx.strokeStyle = '#ff9f1c';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
       }
 
       // Outer Glass Tube Rim & Specular Highlights
-      ctx.strokeStyle = 'rgba(200, 225, 255, 0.35)';
+      ctx.strokeStyle = 'rgba(255, 218, 175, 0.38)';
       ctx.lineWidth = 2.5;
       ctx.beginPath();
       ctx.moveTo(leftX - tubeRadius, tubeTopY);
@@ -2486,13 +2627,138 @@
       ctx.lineTo(rightX - tubeRadius, tubeTopY);
       ctx.stroke();
 
+      // Visual Pressure Difference (ΔP) Calliper between Left & Right Columns
+      const midColX = uBendCenterX;
+      ctx.save();
+      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle = 'rgba(255, 209, 102, 0.65)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(leftX + tubeRadius + 2, leftSurfaceY);
+      ctx.lineTo(midColX + 12, leftSurfaceY);
+      ctx.moveTo(rightX - tubeRadius - 2, rightSurfaceY);
+      ctx.lineTo(midColX - 12, rightSurfaceY);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      const diffColor = this.sim.inCore
+        ? '#ffd166'
+        : this.sim.inZone
+          ? '#7ae582'
+          : kpa >= CONFIG.REDLINE_KPA
+            ? '#ff4d6d'
+            : '#ff9f1c';
+
+      if (Math.abs(leftSurfaceY - rightSurfaceY) > 6) {
+        ctx.strokeStyle = diffColor;
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(midColX, leftSurfaceY);
+        ctx.lineTo(midColX, rightSurfaceY);
+        ctx.stroke();
+
+        // Arrowheads
+        const topY = Math.min(leftSurfaceY, rightSurfaceY);
+        const botY = Math.max(leftSurfaceY, rightSurfaceY);
+        ctx.fillStyle = diffColor;
+        ctx.beginPath();
+        ctx.moveTo(midColX, topY);
+        ctx.lineTo(midColX - 4, topY + 6);
+        ctx.lineTo(midColX + 4, topY + 6);
+        ctx.closePath();
+        ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(midColX, botY);
+        ctx.lineTo(midColX - 4, botY - 6);
+        ctx.lineTo(midColX + 4, botY - 6);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      // Centered ΔP pill badge between columns
+      const badgeY = MathUtils.clamp((leftSurfaceY + rightSurfaceY) * 0.5, tubeTopY + 26, tubeBottomY - 26);
+      ctx.fillStyle = 'rgba(13, 17, 23, 0.92)';
+      this._roundRect(ctx, midColX - 42, badgeY - 13, 84, 26, 6);
+      ctx.fill();
+      ctx.strokeStyle = diffColor;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      ctx.fillStyle = diffColor;
+      ctx.font = 'bold 11px Consolas, monospace';
+      ctx.textAlign = 'center';
+      const signStr = deltaP >= 0 ? '+' : '';
+      ctx.fillText(`ΔP ${signStr}${deltaP.toFixed(1)}`, midColX, badgeY + 4);
+      ctx.restore();
+
       // Right-limb pointer arrow at current meniscus height
       ctx.fillStyle = this.sim.inCore ? '#ffd166' : this.sim.inZone ? '#7ae582' : '#f8f9fa';
       ctx.beginPath();
-      ctx.moveTo(rightX + 22, rightSurfaceY);
-      ctx.lineTo(rightX + 34, rightSurfaceY - 6);
-      ctx.lineTo(rightX + 34, rightSurfaceY + 6);
+      ctx.moveTo(rightX + 20, rightSurfaceY);
+      ctx.lineTo(rightX + 31, rightSurfaceY - 5);
+      ctx.lineTo(rightX + 31, rightSurfaceY + 5);
       ctx.closePath();
+      ctx.fill();
+
+      // RIGHT-SIDE INTERACTIVE LIQUID BALANCE TRIM & ΔP PANEL (x=1124..1224)
+      ctx.fillStyle = '#11151d';
+      this._roundRect(ctx, 1122, 160, 104, 120, 8);
+      ctx.fill();
+      ctx.strokeStyle = '#534530';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#9aa5b4';
+      ctx.font = 'bold 10px Consolas, monospace';
+      ctx.fillText('PRESSURE DIFF', 1174, 178);
+
+      ctx.fillStyle = diffColor;
+      ctx.font = 'bold 17px Consolas, monospace';
+      ctx.fillText(`${signStr}${deltaP.toFixed(1)}`, 1174, 202);
+      ctx.fillStyle = '#a7b4c4';
+      ctx.font = '10px Consolas, monospace';
+      ctx.fillText('kPa (L vs R)', 1174, 217);
+
+      // Bidirectional ΔP visual bar inside meter
+      ctx.fillStyle = '#090c10';
+      ctx.fillRect(1134, 232, 80, 12);
+      ctx.strokeStyle = '#3c3428';
+      ctx.strokeRect(1134, 232, 80, 12);
+      const barFrac = MathUtils.clamp(deltaP / 60, -1, 1);
+      ctx.fillStyle = diffColor;
+      if (barFrac >= 0) {
+        ctx.fillRect(1174, 234, barFrac * 38, 8);
+      } else {
+        ctx.fillRect(1174 + barFrac * 38, 234, -barFrac * 38, 8);
+      }
+      ctx.fillStyle = '#e6c27a';
+      ctx.fillRect(1173, 229, 2, 18);
+
+      ctx.fillStyle = '#9aa5b4';
+      ctx.font = '10px Consolas, monospace';
+      ctx.fillText(`TRIM ${trimKpa >= 0 ? '+' : ''}${trimKpa.toFixed(1)}`, 1174, 268);
+
+      // Trim Up (+), Slider Gauge, Trim Down (-), Zero buttons
+      const { trimUp, trimDown, trimZero } = CONFIG.CONTROLS;
+      this._drawSmallTrimBtn(ctx, trimUp, '+ BAL [X]', this.sim._activeTrimDir > 0, '#ff9f1c');
+      this._drawSmallTrimBtn(ctx, trimDown, '- BAL [Z]', this.sim._activeTrimDir < 0, '#4cc9f0');
+      this._drawSmallTrimBtn(ctx, trimZero, 'ZERO [V]', Math.abs(trimKpa) < 0.5, '#7ae582');
+
+      // Trim piston bar between trimUp and trimDown (y=350..448)
+      ctx.fillStyle = '#0d1117';
+      this._roundRect(ctx, 1154, 350, 40, 98, 6);
+      ctx.fill();
+      ctx.strokeStyle = '#534530';
+      ctx.stroke();
+      ctx.strokeStyle = '#3b4352';
+      ctx.beginPath();
+      ctx.moveTo(1156, 399);
+      ctx.lineTo(1192, 399);
+      ctx.stroke();
+      const knobY = MathUtils.lerp(436, 362, (trimKpa + 25) / 50);
+      ctx.fillStyle = '#ffd166';
+      this._roundRect(ctx, 1158, knobY - 6, 32, 12, 3);
       ctx.fill();
 
       // Digital / Mechanical Readout Panel at bottom of Manometer Board
@@ -2505,13 +2771,28 @@
 
       ctx.textAlign = 'left';
       ctx.fillStyle = '#e6c27a';
-      ctx.font = 'bold 20px Consolas, monospace';
-      ctx.fillText(`${kpa.toFixed(1)} kPa`, boardX + 42, boardY + 537);
+      ctx.font = 'bold 19px Consolas, monospace';
+      ctx.fillText(`${kpa.toFixed(1)} kPa`, boardX + 40, boardY + 537);
 
       ctx.textAlign = 'right';
       ctx.fillStyle = this.sim.statusColor;
       ctx.font = 'bold 15px Consolas, monospace';
-      ctx.fillText(this.sim.statusLabel, boardX + boardW - 42, boardY + 535);
+      ctx.fillText(this.sim.statusLabel, boardX + boardW - 40, boardY + 535);
+    }
+
+    _drawSmallTrimBtn(ctx, rect, label, active, accentColor) {
+      const hover = MathUtils.pointInRect(this.input.pointer.x, this.input.pointer.y, rect);
+      ctx.fillStyle = active ? '#2b2419' : hover ? '#242934' : '#181c24';
+      this._roundRect(ctx, rect.x, rect.y, rect.w, rect.h, 6);
+      ctx.fill();
+      ctx.strokeStyle = active ? accentColor : hover ? '#d8b06a' : '#634d30';
+      ctx.lineWidth = active ? 2.5 : 1.5;
+      ctx.stroke();
+
+      ctx.fillStyle = active ? '#fff8e7' : '#e6c27a';
+      ctx.font = 'bold 11px Consolas, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(label, rect.x + rect.w * 0.5, rect.y + rect.h * 0.5 + 4);
     }
 
     _drawFloorPropsAndWorker(ctx) {
@@ -2999,7 +3280,7 @@
       ctx.font = '12px Consolas, monospace';
       ctx.textAlign = 'center';
       ctx.fillText(
-        '[WASD / ARROWS] Move   ·   [Q] Bellows   ·   [SPACE] Vent   ·   [F] Seal   ·   [C] Hitboxes   ·   [P] Pause   ·   [M] Mute',
+        '[WASD/ARROWS] Move · [Q] Bellows · [SPACE] Vent · [Z/X] Slag Balance · [F] Seal · [C] Hitboxes · [P] Pause · [M] Mute',
         W / 2,
         H - 18
       );
@@ -3050,9 +3331,9 @@
 
       const lines = [
         '• Move the maintenance worker with [WASD] or [ARROW KEYS].',
-        '• Keep the U-Tube mercury meniscus inside the glowing GREEN BAND.',
-        '• Hold [Q] (or STOKE BELLOWS) to raise heat and pressure.',
-        '• Hold [SPACE] (or RELIEF VENT) to vent excess; press [F] to seal leaks.',
+        '• Keep the molten-slag meniscus inside the glowing GREEN BAND.',
+        '• Hold [Q] (Bellows) & [SPACE] (Vent); tune balance with [Z / X].',
+        '• Click glowing PIPE LEAKS (or press [F]) to seal ruptures fast.',
       ];
 
       ctx.textAlign = 'left';
@@ -3234,6 +3515,16 @@
         } else if (clicked) {
           this.sim.togglePause();
         }
+        return;
+      }
+
+      // Zero Manometer Balance Trim ([V] or clicking ZERO button)
+      if (
+        this.input.consumeKeyPress('KeyV') ||
+        (clicked && MathUtils.pointInRect(px, py, CONFIG.CONTROLS.trimZero))
+      ) {
+        this.sim.manometer.zeroTrim();
+        this.sound.playClang();
         return;
       }
 
