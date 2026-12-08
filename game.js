@@ -955,10 +955,15 @@
       }
 
       this._drawWorkshopBackdrop(ctx, W, H);
+      this._drawFoundryWallsAndBeams(ctx, W, H);
+      this._drawBackgroundPipesAndTanks(ctx);
+      this._drawConveyorBelts(ctx);
+      this._drawMetalPlatformsAndSlagChannel(ctx);
       this._drawConnectingManifold(ctx);
       this._drawFurnaceAndCrucible(ctx);
       this._drawBourdonGauge(ctx, 605, 200, 62);
       this._drawUTubeManometer(ctx);
+      this._drawWarningLights(ctx);
       this._drawInteractiveControls(ctx);
       this._drawParticles(ctx);
       this._drawTopHUD(ctx, W);
@@ -995,42 +1000,465 @@
     }
 
     _drawWorkshopBackdrop(ctx, W, H) {
-      // Slate workshop plate
+      // Deep foundry interior atmosphere
       const bg = ctx.createLinearGradient(0, 0, 0, H);
-      bg.addColorStop(0, '#12161e');
-      bg.addColorStop(0.6, '#151a24');
-      bg.addColorStop(1, '#0d1016');
+      bg.addColorStop(0, '#0e1118');
+      bg.addColorStop(0.55, '#151923');
+      bg.addColorStop(1, '#0b0d12');
       ctx.fillStyle = bg;
       ctx.fillRect(0, 0, W, H);
 
-      // Warm crucible ambient glow
-      const heatGlow = ctx.createRadialGradient(300, 400, 30, 300, 400, 360);
-      const glowAlpha = 0.14 + this.sim.bellowsPower * 0.12;
-      heatGlow.addColorStop(0, `rgba(255, 132, 43, ${glowAlpha})`);
-      heatGlow.addColorStop(1, 'rgba(255, 132, 43, 0)');
+      // Warm crucible & slag trench ambient glow
+      const heatGlow = ctx.createRadialGradient(300, 410, 35, 300, 410, 430);
+      const glowAlpha = 0.16 + this.sim.bellowsPower * 0.14;
+      heatGlow.addColorStop(0, `rgba(255, 128, 38, ${glowAlpha})`);
+      heatGlow.addColorStop(0.55, `rgba(214, 72, 22, ${glowAlpha * 0.45})`);
+      heatGlow.addColorStop(1, 'rgba(255, 128, 38, 0)');
       ctx.fillStyle = heatGlow;
       ctx.fillRect(0, 0, W, H);
 
-      // Subtle blueprint / workshop grid
-      ctx.strokeStyle = 'rgba(180, 155, 110, 0.045)';
-      ctx.lineWidth = 1;
-      for (let x = 40; x < W; x += 40) {
-        ctx.beginPath();
-        ctx.moveTo(x, 76);
-        ctx.lineTo(x, H - 30);
-        ctx.stroke();
-      }
-      for (let y = 80; y < H - 20; y += 40) {
-        ctx.beginPath();
-        ctx.moveTo(0, y);
-        ctx.lineTo(W, y);
-        ctx.stroke();
-      }
+      const slagGlow = ctx.createLinearGradient(0, 520, 0, 630);
+      slagGlow.addColorStop(0, 'rgba(255, 95, 24, 0)');
+      slagGlow.addColorStop(0.65, 'rgba(255, 95, 24, 0.14)');
+      slagGlow.addColorStop(1, 'rgba(255, 95, 24, 0)');
+      ctx.fillStyle = slagGlow;
+      ctx.fillRect(16, 520, 740, 110);
 
       // Outer brass stage frame
       ctx.strokeStyle = '#3c3428';
       ctx.lineWidth = 2;
       ctx.strokeRect(10, 10, W - 20, H - 20);
+    }
+
+    _drawFoundryWallsAndBeams(ctx, W, H) {
+      // Refractory brick bays behind the furnace & tanks (left/center foundry bay)
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(18, 78, 738, 498);
+      ctx.clip();
+
+      // Corrugated steel upper wall cladding
+      ctx.fillStyle = '#171c26';
+      ctx.fillRect(18, 78, 738, 170);
+      for (let x = 22; x < 756; x += 14) {
+        ctx.fillStyle = x % 28 === 0 ? 'rgba(255,255,255,0.025)' : 'rgba(0,0,0,0.22)';
+        ctx.fillRect(x, 78, 7, 170);
+      }
+
+      // Frosted industrial clerestory windows along upper wall
+      for (const wx of [72, 198, 492, 622]) {
+        const winGrad = ctx.createLinearGradient(wx, 92, wx, 150);
+        winGrad.addColorStop(0, '#273447');
+        winGrad.addColorStop(1, '#161e2b');
+        ctx.fillStyle = winGrad;
+        ctx.fillRect(wx, 92, 86, 54);
+        ctx.strokeStyle = '#343e4f';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(wx, 92, 86, 54);
+        // Window muntins
+        ctx.beginPath();
+        ctx.moveTo(wx + 43, 92);
+        ctx.lineTo(wx + 43, 146);
+        ctx.moveTo(wx, 119);
+        ctx.lineTo(wx + 86, 119);
+        ctx.stroke();
+      }
+
+      // Lower refractory brickwork wall
+      const brickH = 18;
+      const brickW = 42;
+      for (let row = 0; row < 19; row++) {
+        const by = 248 + row * brickH;
+        const offset = (row % 2) * (brickW * 0.5);
+        for (let bx = 18 - offset; bx < 756; bx += brickW) {
+          const shade = ((row * 7 + Math.floor(bx / brickW) * 13) % 5) * 3;
+          ctx.fillStyle = `rgb(${29 + shade}, ${24 + Math.floor(shade * 0.6)}, ${24 + Math.floor(shade * 0.4)})`;
+          ctx.fillRect(bx + 1, by + 1, brickW - 2, brickH - 2);
+        }
+      }
+
+      // Heat-soot gradient near ceiling and floor
+      const sootTop = ctx.createLinearGradient(0, 78, 0, 170);
+      sootTop.addColorStop(0, 'rgba(6, 8, 12, 0.72)');
+      sootTop.addColorStop(1, 'rgba(6, 8, 12, 0)');
+      ctx.fillStyle = sootTop;
+      ctx.fillRect(18, 78, 738, 92);
+      ctx.restore();
+
+      // Right bay corrugated steel panel behind Manometer Board
+      ctx.fillStyle = '#12161f';
+      ctx.fillRect(756, 78, W - 772, H - 106);
+      for (let x = 760; x < W - 18; x += 18) {
+        ctx.fillStyle = 'rgba(255,255,255,0.018)';
+        ctx.fillRect(x, 78, 6, H - 106);
+      }
+
+      // Ceiling steel truss girder (y = 78..100)
+      ctx.fillStyle = '#202632';
+      ctx.fillRect(16, 78, W - 32, 16);
+      ctx.strokeStyle = '#384152';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(16, 78, W - 32, 16);
+      ctx.strokeStyle = '#2c3442';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      for (let tx = 24; tx < W - 40; tx += 36) {
+        ctx.moveTo(tx, 79);
+        ctx.lineTo(tx + 18, 93);
+        ctx.lineTo(tx + 36, 79);
+      }
+      ctx.stroke();
+
+      // Heavy vertical Steel I-Beam Columns
+      for (const colX of [18, 444, 736, W - 36]) {
+        ctx.fillStyle = '#232934';
+        ctx.fillRect(colX, 78, 18, H - 106);
+        ctx.fillStyle = '#343c4b';
+        ctx.fillRect(colX + 4, 78, 10, H - 106);
+        ctx.strokeStyle = '#12161d';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(colX, 78, 18, H - 106);
+
+        // Column rivets
+        ctx.fillStyle = '#5a6578';
+        for (let ry = 104; ry < H - 40; ry += 44) {
+          ctx.beginPath();
+          ctx.arc(colX + 9, ry, 2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      // Foundry sector stencil on wall
+      ctx.fillStyle = 'rgba(230, 194, 122, 0.16)';
+      ctx.font = 'bold 11px Consolas, monospace';
+      ctx.textAlign = 'left';
+      ctx.fillText('FOUNDRY BAY 04 // HIGH-PRESSURE SMELTERY', 48, 232);
+    }
+
+    _drawBackgroundPipesAndTanks(ctx) {
+      // Helper for steel pipe segments
+      const drawPipe = (x1, y1, x2, y2, thickness, dark = '#28303d', highlight = '#4d596e') => {
+        ctx.save();
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle = '#11151c';
+        ctx.lineWidth = thickness + 4;
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+
+        ctx.strokeStyle = dark;
+        ctx.lineWidth = thickness;
+        ctx.stroke();
+
+        ctx.strokeStyle = highlight;
+        ctx.lineWidth = Math.max(2, thickness * 0.28);
+        ctx.stroke();
+        ctx.restore();
+      };
+
+      // Background steam & coolant pipe network
+      drawPipe(60, 182, 378, 182, 12, '#323a48', '#58647a');
+      drawPipe(60, 182, 60, 270, 12, '#323a48', '#58647a');
+      drawPipe(488, 146, 488, 360, 10, '#2a333f', '#4b5769');
+      drawPipe(488, 360, 648, 360, 10, '#2a333f', '#4b5769');
+      drawPipe(686, 274, 686, 330, 12, '#4a3826', '#7d5f3e');
+      drawPipe(605, 286, 605, 456, 8, '#2b3340', '#4d5a6e');
+      drawPipe(535, 385, 535, 548, 9, '#2b3340', '#4d5a6e');
+
+      // Handwheel shutoff valves on background pipes
+      for (const [vx, vy] of [[488, 224], [535, 424]]) {
+        ctx.fillStyle = '#a63434';
+        ctx.beginPath();
+        ctx.arc(vx, vy, 10, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#1d1010';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.strokeStyle = '#f28b82';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(vx - 7, vy);
+        ctx.lineTo(vx + 7, vy);
+        ctx.moveTo(vx, vy - 7);
+        ctx.lineTo(vx, vy + 7);
+        ctx.stroke();
+      }
+
+      // LEFT AIR-BLAST PRESSURE TANK (x=38..126, y=248..532)
+      const tx = 40;
+      const ty = 252;
+      const tw = 86;
+      const th = 268;
+
+      const tankGrad = ctx.createLinearGradient(tx, 0, tx + tw, 0);
+      tankGrad.addColorStop(0, '#202630');
+      tankGrad.addColorStop(0.32, '#4c5769');
+      tankGrad.addColorStop(0.68, '#2d3442');
+      tankGrad.addColorStop(1, '#171b22');
+
+      ctx.fillStyle = tankGrad;
+      this._roundRect(ctx, tx, ty, tw, th, 36);
+      ctx.fill();
+      ctx.strokeStyle = '#101318';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+
+      // Tank welded steel bands
+      for (const bandY of [ty + 46, ty + 134, ty + 216]) {
+        ctx.fillStyle = '#3b4352';
+        ctx.fillRect(tx - 2, bandY, tw + 4, 10);
+        ctx.strokeStyle = '#151920';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(tx - 2, bandY, tw + 4, 10);
+      }
+
+      // Tank legs down to platform
+      ctx.fillStyle = '#252c36';
+      ctx.fillRect(tx + 12, ty + th - 12, 12, 34);
+      ctx.fillRect(tx + tw - 24, ty + th - 12, 12, 34);
+
+      // Tank stencil & mini dial
+      ctx.fillStyle = '#d8b467';
+      ctx.font = 'bold 10px Consolas, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('BLAST', tx + tw / 2, ty + 88);
+      ctx.fillText('TANK-01', tx + tw / 2, ty + 101);
+
+      ctx.fillStyle = '#11151c';
+      ctx.beginPath();
+      ctx.arc(tx + tw / 2, ty + 178, 16, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#b58942';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      const tAngle = -Math.PI * 0.8 + (this.sim.bellowsPower * 1.4 + 0.3) * Math.PI * 0.7;
+      ctx.strokeStyle = '#ffd166';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(tx + tw / 2, ty + 178);
+      ctx.lineTo(tx + tw / 2 + Math.cos(tAngle) * 11, ty + 178 + Math.sin(tAngle) * 11);
+      ctx.stroke();
+
+      // TWIN AUXILIARY CONDENSER TANKS (x=642..730, y=322..456)
+      for (const [cx, label] of [[644, 'N2'], [692, 'HG']]) {
+        const cGrad = ctx.createLinearGradient(cx, 0, cx + 38, 0);
+        cGrad.addColorStop(0, '#28313d');
+        cGrad.addColorStop(0.35, '#59677b');
+        cGrad.addColorStop(1, '#1b2029');
+        ctx.fillStyle = cGrad;
+        this._roundRect(ctx, cx, 322, 38, 134, 16);
+        ctx.fill();
+        ctx.strokeStyle = '#11151b';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        // Brass collar & warning stripe
+        ctx.fillStyle = '#b58441';
+        ctx.fillRect(cx + 8, 314, 22, 10);
+        ctx.fillStyle = label === 'HG' ? 'rgba(230, 57, 70, 0.65)' : 'rgba(76, 201, 240, 0.55)';
+        ctx.fillRect(cx + 2, 356, 34, 8);
+        ctx.fillStyle = '#e5dcc8';
+        ctx.font = 'bold 10px Consolas, monospace';
+        ctx.fillText(label, cx + 19, 405);
+      }
+    }
+
+    _drawConveyorBelts(ctx) {
+      const drawBelt = (x, y, w, h, speed, direction = 1, itemColor = '#d89b48') => {
+        // Steel frame
+        ctx.fillStyle = '#252b36';
+        this._roundRect(ctx, x, y, w, h, h * 0.5);
+        ctx.fill();
+        ctx.strokeStyle = '#10141a';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        // Moving belt cleats
+        ctx.save();
+        this._roundRect(ctx, x + 2, y + 2, w - 4, h - 4, h * 0.45);
+        ctx.clip();
+        const cleatSpacing = 22;
+        const shift = ((this.sim.time * speed * direction) % cleatSpacing + cleatSpacing) % cleatSpacing;
+        ctx.strokeStyle = '#475163';
+        ctx.lineWidth = 3;
+        for (let cx = x - cleatSpacing + shift; cx < x + w + cleatSpacing; cx += cleatSpacing) {
+          ctx.beginPath();
+          ctx.moveTo(cx, y + 1);
+          ctx.lineTo(cx, y + h - 1);
+          ctx.stroke();
+        }
+        ctx.restore();
+
+        // End rollers
+        for (const rx of [x + h * 0.5, x + w - h * 0.5]) {
+          ctx.fillStyle = '#6c7789';
+          ctx.beginPath();
+          ctx.arc(rx, y + h * 0.5, h * 0.36, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = '#1b2028';
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
+
+        // Animated cargo / ore chunks riding the top surface
+        const itemSpan = 68;
+        const itemShift = ((this.sim.time * speed * direction) % itemSpan + itemSpan) % itemSpan;
+        for (let ix = x + 16 + itemShift; ix < x + w - 18; ix += itemSpan) {
+          ctx.fillStyle = itemColor;
+          ctx.fillRect(ix - 8, y - 9, 16, 9);
+          ctx.strokeStyle = '#1a140d';
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(ix - 8, y - 9, 16, 9);
+        }
+      };
+
+      // 1. Upper Ore Feed Conveyor feeding into Reagent Hopper (x=24..258, y=132)
+      drawBelt(24, 132, 234, 16, 36, 1, this.sim.nextReagent.color);
+      // Support struts under upper conveyor
+      ctx.fillStyle = '#333b49';
+      ctx.fillRect(58, 148, 8, 34);
+      ctx.fillRect(194, 148, 8, 34);
+
+      // 2. Lower Ingot Output Conveyor (x=472..736, y=472)
+      drawBelt(472, 472, 264, 18, 28, 1, '#c89242');
+      // Conveyor legs to platform
+      ctx.fillStyle = '#2d3440';
+      ctx.fillRect(496, 490, 10, 56);
+      ctx.fillRect(702, 490, 10, 56);
+    }
+
+    _drawMetalPlatformsAndSlagChannel(ctx) {
+      // 1. Upper Gantry Catwalk spanning left wall to central column (x=18..444, y=178)
+      ctx.fillStyle = '#262d38';
+      ctx.fillRect(18, 182, 426, 9);
+      ctx.strokeStyle = '#11151b';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(18, 182, 426, 9);
+
+      // Catwalk safety handrail (only on open left span x=24..186 so it doesn't cross hopper)
+      ctx.strokeStyle = '#6f7b8f';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(24, 164);
+      ctx.lineTo(186, 164);
+      for (let px = 28; px <= 186; px += 32) {
+        ctx.moveTo(px, 164);
+        ctx.lineTo(px, 182);
+      }
+      ctx.stroke();
+
+      // 2. Main Steel Floor Deck Platform (y=544..558)
+      ctx.fillStyle = '#2b323f';
+      ctx.fillRect(18, 544, 736, 14);
+      ctx.strokeStyle = '#10141a';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(18, 544, 736, 14);
+
+      // Caution hazard stripes along platform lip
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(20, 546, 732, 8);
+      ctx.clip();
+      for (let sx = 12; sx < 760; sx += 24) {
+        ctx.fillStyle = '#d49a2a';
+        ctx.beginPath();
+        ctx.moveTo(sx, 554);
+        ctx.lineTo(sx + 10, 554);
+        ctx.lineTo(sx + 18, 546);
+        ctx.lineTo(sx + 8, 546);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+
+      // 3. GLOWING MOLTEN-SLAG CHANNEL / FOUNDRY TRENCH (y=558..580)
+      const trenchX = 20;
+      const trenchY = 558;
+      const trenchW = 732;
+      const trenchH = 22;
+
+      // Dark stone-lined channel walls
+      ctx.fillStyle = '#120b09';
+      ctx.fillRect(trenchX, trenchY, trenchW, trenchH);
+
+      // Flowing molten slag gradient
+      const slagGrad = ctx.createLinearGradient(0, trenchY, 0, trenchY + trenchH);
+      slagGrad.addColorStop(0, '#ff9f1c');
+      slagGrad.addColorStop(0.45, '#ff5400');
+      slagGrad.addColorStop(1, '#8c1d04');
+      ctx.fillStyle = slagGrad;
+      ctx.fillRect(trenchX + 2, trenchY + 4, trenchW - 4, trenchH - 6);
+
+      // Animated bright magma ripples & cooling slag crusts
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(trenchX + 2, trenchY + 4, trenchW - 4, trenchH - 6);
+      ctx.clip();
+      const flow = (this.sim.time * 44) % 80;
+      for (let rx = trenchX - 80 + flow; rx < trenchX + trenchW; rx += 80) {
+        ctx.fillStyle = 'rgba(255, 240, 160, 0.52)';
+        ctx.beginPath();
+        ctx.ellipse(rx + 22, trenchY + 11, 18, 3, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = 'rgba(46, 18, 10, 0.72)';
+        ctx.beginPath();
+        ctx.ellipse(rx + 56, trenchY + 13, 14, 4, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+
+      // Heavy iron floor grates spanning over the slag trench
+      ctx.fillStyle = '#252a34';
+      for (let gx = 36; gx < trenchX + trenchW - 20; gx += 46) {
+        ctx.fillRect(gx, trenchY, 8, trenchH);
+      }
+      ctx.strokeStyle = '#14171e';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(trenchX, trenchY, trenchW, trenchH);
+    }
+
+    _drawWarningLights(ctx) {
+      const activeLeaks = this.sim.leaks.some((l) => l.active);
+      const redline = this.sim.manometer.mercuryKpa >= CONFIG.REDLINE_KPA;
+      const lowHull = this.sim.integrity < 30;
+      const alertMode = redline || lowHull || activeLeaks;
+
+      const beacons = [
+        { x: 453, y: 108 },
+        { x: 745, y: 108 },
+        { x: 1253, y: 108 },
+      ];
+
+      for (let i = 0; i < beacons.length; i++) {
+        const b = beacons[i];
+        const phase = this.sim.time * (alertMode ? 11 : 2.6) + i * 1.4;
+        const pulse = 0.45 + 0.55 * Math.max(0, Math.sin(phase));
+        const color = redline || lowHull ? '255, 56, 86' : activeLeaks ? '255, 145, 0' : '245, 178, 54';
+
+        // Volumetric warning glow cone
+        const cone = ctx.createRadialGradient(b.x, b.y, 2, b.x, b.y, alertMode ? 68 : 34);
+        cone.addColorStop(0, `rgba(${color}, ${0.72 * pulse})`);
+        cone.addColorStop(1, `rgba(${color}, 0)`);
+        ctx.fillStyle = cone;
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, alertMode ? 68 : 34, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Beacon housing & glass dome
+        ctx.fillStyle = '#2b323e';
+        ctx.fillRect(b.x - 8, b.y + 4, 16, 6);
+        ctx.fillStyle = `rgba(${color}, ${0.45 + 0.55 * pulse})`;
+        ctx.beginPath();
+        ctx.arc(b.x, b.y + 2, 7, Math.PI, 0);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = '#141820';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      }
     }
 
     _drawConnectingManifold(ctx) {
@@ -1167,13 +1595,86 @@
         ctx.fillText(fr.spec.symbol, fr.x, fr.y + 3.5);
       }
 
-      // Furnace Hearth & Animated Flame beneath Crucible
-      ctx.fillStyle = '#1d222b';
-      this._roundRect(ctx, 180, 466, 240, 86, 10);
+      // Animated Accordion Bellows feeding the Furnace Hearth (x=130..180, y=474..534)
+      const compress = this.sim.bellowsPower * 14;
+      const bLeft = 130 + compress * 0.5;
+      const bRight = 180;
+      ctx.fillStyle = '#5a3a22';
+      ctx.beginPath();
+      ctx.moveTo(bLeft, 480);
+      ctx.lineTo(bRight, 492);
+      ctx.lineTo(bRight, 518);
+      ctx.lineTo(bLeft, 530);
+      ctx.closePath();
       ctx.fill();
-      ctx.strokeStyle = '#4b5563';
+      ctx.strokeStyle = '#24160b';
       ctx.lineWidth = 2;
       ctx.stroke();
+      // Accordion pleats
+      ctx.strokeStyle = '#8b5e34';
+      ctx.lineWidth = 1.5;
+      for (let i = 1; i <= 3; i++) {
+        const px = MathUtils.lerp(bLeft, bRight, i / 4);
+        const halfH = MathUtils.lerp(24, 14, i / 4);
+        ctx.beginPath();
+        ctx.moveTo(px, 505 - halfH);
+        ctx.lineTo(px, 505 + halfH);
+        ctx.stroke();
+      }
+      // Blast tuyere nozzle into firebox
+      ctx.fillStyle = '#4e5868';
+      ctx.fillRect(176, 499, 18, 12);
+
+      // Slag Tap Spout & Molten Trickle on right flank into the Floor Slag Trench
+      ctx.fillStyle = '#3b4250';
+      ctx.beginPath();
+      ctx.moveTo(404, 424);
+      ctx.lineTo(438, 440);
+      ctx.lineTo(438, 450);
+      ctx.lineTo(398, 438);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = '#181c24';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      // Glowing molten slag stream pouring from spout into trench (x=434, y=446..562)
+      const streamPulse = 2.6 + Math.sin(this.sim.time * 12) * 0.8;
+      const streamGrad = ctx.createLinearGradient(434, 446, 434, 562);
+      streamGrad.addColorStop(0, '#ffd166');
+      streamGrad.addColorStop(0.5, '#ff6b1a');
+      streamGrad.addColorStop(1, '#e63900');
+      ctx.strokeStyle = streamGrad;
+      ctx.lineWidth = streamPulse;
+      ctx.beginPath();
+      ctx.moveTo(435, 446);
+      ctx.quadraticCurveTo(438, 504, 434, 562);
+      ctx.stroke();
+
+      // Furnace Structural Steel Buttress Pillars & Hearth Frame
+      ctx.fillStyle = '#1a1f28';
+      this._roundRect(ctx, 174, 462, 252, 84, 8);
+      ctx.fill();
+      ctx.strokeStyle = '#525d70';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+
+      // Brick-lined Firebox Arched Opening
+      ctx.fillStyle = '#100c0b';
+      this._roundRect(ctx, 198, 474, 204, 56, 14);
+      ctx.fill();
+      ctx.strokeStyle = '#734c29';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      // Iron tie-rod braces flanking crucible
+      for (const rx of [180, 412]) {
+        ctx.fillStyle = '#353d4b';
+        ctx.fillRect(rx, 260, 8, 206);
+        ctx.strokeStyle = '#151920';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(rx, 260, 8, 206);
+      }
 
       // Flame intensity
       const flamePower = MathUtils.clamp(0.35 + this.sim.bellowsPower * 0.75 - this.sim.ventOpen * 0.2, 0.15, 1.15);
