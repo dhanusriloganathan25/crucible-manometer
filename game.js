@@ -54,6 +54,7 @@
         smeltRate: 12,
         reagentInterval: 9.0,
         surgeStrength: 10,
+        parTime: 45,
       },
       {
         name: 'INTERLOCK BAY · QUICKSILVER',
@@ -66,6 +67,7 @@
         smeltRate: 10.5,
         reagentInterval: 6.8,
         surgeStrength: 19,
+        parTime: 65,
       },
       {
         name: 'CONVEYOR BAY · COBALT STEEL',
@@ -78,6 +80,7 @@
         smeltRate: 9.8,
         reagentInterval: 5.8,
         surgeStrength: 24,
+        parTime: 75,
       },
       {
         name: 'AETHER BRASS',
@@ -90,6 +93,7 @@
         smeltRate: 9.2,
         reagentInterval: 5.2,
         surgeStrength: 29,
+        parTime: 85,
       },
       {
         name: 'FINAL CORE · SOLARIS GOLD',
@@ -102,6 +106,7 @@
         smeltRate: 8.6,
         reagentInterval: 4.6,
         surgeStrength: 32,
+        parTime: 95,
       },
     ],
 
@@ -142,6 +147,8 @@
       auxSiphon: { x: 1048, y: 456, w: 62, h: 44 },
       retryLevel: { x: 400, y: 422, w: 230, h: 46 },
       newRun: { x: 650, y: 422, w: 230, h: 46 },
+      titleStart: { x: 400, y: 454, w: 230, h: 46 },
+      titleContinue: { x: 650, y: 454, w: 230, h: 46 },
       mute: { x: 1214, y: 20, w: 46, h: 36 },
       pause: { x: 1158, y: 20, w: 46, h: 36 },
     },
@@ -200,6 +207,7 @@
     ],
 
     STORAGE_KEY: 'crucible_manometer_best_v1',
+    PROGRESS_KEY: 'crucible_manometer_progress_v2',
   });
 
   /* ============================================================================
@@ -1428,6 +1436,10 @@
           current: 0,
           best: Math.floor(bestScore),
           multiplier: 1,
+          accuracyPct: 100,
+          lastLevelBonus: 0,
+          lastGrade: '-',
+          highestLevel: 1,
         },
         gameStatus: 'TITLE',
         levelProgress: {
@@ -1440,6 +1452,9 @@
           tankSpread: 46,
           allTanksSafe: false,
           puzzleReady: false,
+          levelElapsed: 0,
+          parTime: CONFIG.BATCHES[0].parTime,
+          accuracyPct: 100,
           auxTap: 'B↔N2',
           auxLeftKpa: 66,
           auxRightKpa: 38,
@@ -1553,6 +1568,10 @@
       stateObj.score.current = Math.floor(sim.score);
       stateObj.score.best = Math.floor(sim.bestScore);
       stateObj.score.multiplier = sim.inCore ? 2 : 1;
+      stateObj.score.accuracyPct = sim.currentAccuracyPct;
+      stateObj.score.lastLevelBonus = sim.lastPerformance ? sim.lastPerformance.totalBonus : 0;
+      stateObj.score.lastGrade = sim.lastPerformance ? sim.lastPerformance.grade : '-';
+      stateObj.score.highestLevel = sim.progress ? sim.progress.highestLevel : 1;
 
       stateObj.levelProgress.assay = sim.smeltProgress;
       stateObj.levelProgress.integrity = sim.integrity;
@@ -1563,6 +1582,9 @@
       stateObj.levelProgress.tankSpread = sim.tankNetwork.tankSpread;
       stateObj.levelProgress.allTanksSafe = sim.tankNetwork.allSafe;
       stateObj.levelProgress.puzzleReady = sim.puzzleReady;
+      stateObj.levelProgress.levelElapsed = sim.levelElapsed;
+      stateObj.levelProgress.parTime = batch.parTime || 65;
+      stateObj.levelProgress.accuracyPct = sim.currentAccuracyPct;
       stateObj.levelProgress.auxTap = sim.tankNetwork.currentAuxTap.short;
       stateObj.levelProgress.auxLeftKpa = sim.tankNetwork.auxLeftKpa;
       stateObj.levelProgress.auxRightKpa = sim.tankNetwork.auxRightKpa;
@@ -1627,7 +1649,8 @@
       });
       this.showColliders = false;
 
-      this.bestScore = this._loadBestScore();
+      this.progress = this._loadProgress();
+      this.bestScore = this.progress.bestScore;
       this.state = 'TITLE'; // 'TITLE' | 'PLAYING' | 'PAUSED' | 'GAME_OVER'
       this.time = 0;
 
@@ -1653,6 +1676,11 @@
       return GameStateManager.updateGameState(this.gameState, this, dt);
     }
 
+    get currentAccuracyPct() {
+      if (!this.accuracySamples) return 100;
+      return Math.round(MathUtils.clamp((this.accuracySum / this.accuracySamples) * 100, 0, 100));
+    }
+
     _recordActivation(type) {
       if (!this.gameState || !this.gameState.activationCount) return;
       if (Object.prototype.hasOwnProperty.call(this.gameState.activationCount, type)) {
@@ -1671,12 +1699,13 @@
           this.conveyorDirection *= -1;
           this.gameState.activationCount.conveyorReversals += 1;
           this.conveyorReversalFlash = 1.6;
+          this.score += 30;
           this.sound.playConveyorReverse(this.conveyorDirection);
           const dirTag = this.conveyorDirection > 0 ? 'FWD >>' : 'REV <<';
           this.particles.spawnSpark(140, 140, '#4cc9f0', 10);
           this.particles.spawnSpark(604, 432, '#4cc9f0', 10);
           this.particles.spawnText(140, 118, `BELT ${dirTag}`, '#4cc9f0');
-          this.particles.spawnText(604, 408, `CONVEYORS REVERSED (${dirTag})`, '#4cc9f0');
+          this.particles.spawnText(604, 408, `BELT REVERSED (${dirTag}) +30`, '#4cc9f0');
           if (this.batchIndex >= 2) {
             const shuttleTag = this.conveyorDirection > 0 ? '<< REV' : 'FWD >>';
             this.particles.spawnSpark(302, 524, '#ffd166', 10);
@@ -1686,26 +1715,139 @@
       }
     }
 
-    _loadBestScore() {
+    _loadProgress() {
+      let legacyBest = 0;
       try {
-        return Number(localStorage.getItem(CONFIG.STORAGE_KEY)) || 0;
+        legacyBest = Number(localStorage.getItem(CONFIG.STORAGE_KEY)) || 0;
       } catch (_) {
-        return 0;
+        legacyBest = 0;
+      }
+
+      const fallback = {
+        bestScore: Math.max(0, Math.floor(legacyBest)),
+        highestLevel: 1,
+        totalClears: 0,
+        bestAccuracyPct: 0,
+        levelBest: {},
+      };
+
+      try {
+        const raw = localStorage.getItem(CONFIG.PROGRESS_KEY);
+        if (!raw) return fallback;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') return fallback;
+        return {
+          bestScore: Math.max(fallback.bestScore, Math.floor(Number(parsed.bestScore) || 0)),
+          highestLevel: MathUtils.clamp(Math.floor(Number(parsed.highestLevel) || 1), 1, CONFIG.BATCHES.length),
+          totalClears: Math.max(0, Math.floor(Number(parsed.totalClears) || 0)),
+          bestAccuracyPct: MathUtils.clamp(Math.floor(Number(parsed.bestAccuracyPct) || 0), 0, 100),
+          levelBest: parsed.levelBest && typeof parsed.levelBest === 'object' ? parsed.levelBest : {},
+        };
+      } catch (_) {
+        return fallback;
       }
     }
 
-    _saveBestScore() {
+    _saveProgress() {
+      this.progress.bestScore = Math.max(this.progress.bestScore || 0, Math.floor(this.bestScore));
+      this.bestScore = this.progress.bestScore;
       try {
         localStorage.setItem(CONFIG.STORAGE_KEY, String(Math.floor(this.bestScore)));
+        localStorage.setItem(CONFIG.PROGRESS_KEY, JSON.stringify(this.progress));
       } catch (_) {
         // Ignore storage restrictions
       }
     }
 
-    resetRun() {
-      this.batchIndex = 0;
-      this.batchesCompleted = 0;
-      this.score = 0;
+    _loadBestScore() {
+      return this._loadProgress().bestScore;
+    }
+
+    _saveBestScore() {
+      this._saveProgress();
+    }
+
+    _captureLevelSnapshot() {
+      const act = this.gameState && this.gameState.activationCount
+        ? { ...this.gameState.activationCount }
+        : { manometer: 0, bellows: 0, vent: 0, leakSeals: 0, valves: 0, conveyorReversals: 0, total: 0 };
+      this._levelSnapshot = {
+        batchIndex: this.batchIndex,
+        batchesCompleted: this.batchesCompleted,
+        endlessUnlocked: this.endlessUnlocked,
+        score: this.score,
+        peakPressure: this.peakPressure,
+        conveyorDirection: this.conveyorDirection,
+        lastPerformance: this.lastPerformance ? { ...this.lastPerformance } : null,
+        activationCount: act,
+      };
+    }
+
+    _evaluateLevelPerformance(clearedLevelNumber, batchSpec, isFinalClear) {
+      const accuracyPct = this.currentAccuracyPct;
+      const timeSec = Math.max(1, Math.round(this.levelElapsed));
+      const parTime = batchSpec.parTime || 65;
+      const levelActs = Math.max(
+        0,
+        this.gameState.activationCount.total - (this._levelSnapshot ? this._levelSnapshot.activationCount.total : 0)
+      );
+
+      const baseBonus = (isFinalClear ? 1150 : 300) + clearedLevelNumber * 150;
+      const accuracyBonus = Math.round(accuracyPct * 3.5);
+      const timeBonus = Math.max(0, Math.round((parTime - this.levelElapsed) * 8));
+      const activationBonus = Math.min(240, levelActs * 8);
+      const totalBonus = baseBonus + accuracyBonus + timeBonus + activationBonus;
+
+      const timeRatioScore = MathUtils.clamp((parTime * 1.2 - this.levelElapsed) / (parTime * 0.7), 0, 1);
+      const rating = accuracyPct * 0.62 + timeRatioScore * 23 + (this.integrity / 100) * 15;
+      const grade = rating >= 88 ? 'S' : rating >= 74 ? 'A' : rating >= 58 ? 'B' : 'C';
+
+      const prevBest = this.bestScore;
+      this.score += totalBonus;
+      const isNewBest = Math.floor(this.score) > prevBest;
+      if (this.score > this.bestScore) {
+        this.bestScore = Math.floor(this.score);
+      }
+
+      const prevLevelBest = this.progress.levelBest[clearedLevelNumber];
+      const gradeRank = { S: 4, A: 3, B: 2, C: 1 };
+      const bestGrade =
+        prevLevelBest && (gradeRank[prevLevelBest.grade] || 0) > (gradeRank[grade] || 0)
+          ? prevLevelBest.grade
+          : grade;
+      this.progress.levelBest[clearedLevelNumber] = {
+        grade: bestGrade,
+        accuracyPct: Math.max(prevLevelBest ? prevLevelBest.accuracyPct || 0 : 0, accuracyPct),
+        bestTimeSec: prevLevelBest && prevLevelBest.bestTimeSec ? Math.min(prevLevelBest.bestTimeSec, timeSec) : timeSec,
+        bestBonus: Math.max(prevLevelBest ? prevLevelBest.bestBonus || 0 : 0, totalBonus),
+      };
+      this.progress.totalClears = (this.progress.totalClears || 0) + 1;
+      this.progress.highestLevel = Math.max(
+        this.progress.highestLevel || 1,
+        Math.min(CONFIG.BATCHES.length, isFinalClear ? CONFIG.BATCHES.length : this.batchIndex + 1)
+      );
+      this.progress.bestAccuracyPct = Math.max(this.progress.bestAccuracyPct || 0, accuracyPct);
+      this._saveProgress();
+
+      const perf = {
+        level: clearedLevelNumber,
+        grade,
+        accuracyPct,
+        timeSec,
+        parTime,
+        levelActs,
+        baseBonus,
+        accuracyBonus,
+        timeBonus,
+        activationBonus,
+        totalBonus,
+        isNewBest,
+      };
+      this.lastPerformance = perf;
+      return perf;
+    }
+
+    _resetLevelEntities() {
       this.integrity = 100;
       this.smeltProgress = 0;
 
@@ -1714,7 +1856,6 @@
       this.bellowsPower = 0;
       this.ventOpen = 0;
       this.shake = 0;
-      this.peakPressure = 46;
       this._activeTrimDir = 0;
 
       this.targetCenter = 50;
@@ -1724,6 +1865,10 @@
       this.puzzleReady = false;
       this._wasPuzzleReady = false;
       this.balancePulseTimer = 0;
+
+      this.levelElapsed = 0;
+      this.accuracySum = 0;
+      this.accuracySamples = 0;
 
       this.impulsePressure = 0;
       this.impulseTimer = 0;
@@ -1743,12 +1888,12 @@
 
       this.batchBannerTimer = 0;
       this.batchBannerText = '';
+      this.batchBannerSubtext = '';
       this.statusLabel = 'STABLE';
       this.statusColor = '#7ae582';
       this.failureReason = '';
       this.blowoutTank = null;
-      this.endlessUnlocked = false;
-      this.tutorialStep = 1;
+      this.tutorialStep = this.batchIndex === 0 ? 1 : 4;
       this.tutorialMoveDist = 0;
       this.conveyorDirection = 1;
       this.upperConveyorOffset = 0;
@@ -1756,51 +1901,6 @@
       this.shuttleConveyorOffset = 0;
       this._lastTrimDir = 0;
       this.conveyorReversalFlash = 0;
-      this.conveyorCart.x = 520;
-      this.conveyorCartCollider.x = 520;
-      this.shuttleCart.x = 350;
-      this.shuttleCartCollider.x = 350;
-      this.shuttleCartCollider.active = false;
-      this.slagSpawnCooldown = 2.2;
-      this._slagNextIdx = 0;
-      for (const ch of this.slagChannels) {
-        ch.phase = 'DORMANT';
-        ch.countdown = 0;
-        ch.crustTimer = 0;
-        ch.tempC = 1080;
-        ch.collider.active = false;
-      }
-
-      this.manometer.reset();
-      this.tankNetwork.reset(0);
-      this.player.reset();
-      this.particles.clear();
-      this.resetState(this.state);
-    }
-
-    restartLevel() {
-      this.integrity = 100;
-      this.smeltProgress = 0;
-      this.pressure = 46;
-      this.temperature = 680;
-      this.bellowsPower = 0;
-      this.ventOpen = 0;
-      this.shake = 0;
-      this._activeTrimDir = 0;
-      this._wasPuzzleReady = false;
-      this.balancePulseTimer = 0;
-      this.impulsePressure = 0;
-      this.impulseTimer = 0;
-      this.fallingReagent = null;
-      this.reagentTimer = 3.2;
-      this.failureReason = '';
-      this.blowoutTank = null;
-      this.tutorialStep = this.batchIndex === 0 ? 1 : 4;
-      this.tutorialMoveDist = 0;
-      this.conveyorDirection = 1;
-      this._lastTrimDir = 0;
-      this.conveyorReversalFlash = 0;
-      this.shuttleConveyorOffset = 0;
       this.conveyorCart.x = 520;
       this.conveyorCartCollider.x = 520;
       this.shuttleCart.x = 350;
@@ -1815,16 +1915,64 @@
         ch.tempC = 1080;
         ch.collider.active = false;
       }
-      for (const leak of this.leaks) {
-        leak.active = false;
-        leak.age = 0;
-      }
-      this.leakSpawnCooldown = 8;
+
       this.manometer.reset();
       this.tankNetwork.initForLevel(this.batchIndex);
       this.player.reset();
       this.particles.clear();
+    }
+
+    resetRun() {
+      this.batchIndex = 0;
+      this.batchesCompleted = 0;
+      this.score = 0;
+      this.peakPressure = 46;
+      this.endlessUnlocked = false;
+      this.lastPerformance = null;
+
+      this._resetLevelEntities();
+      this.resetState(this.state);
+      this._captureLevelSnapshot();
+      this.updateState(0);
+    }
+
+    startAtLevel(levelOneBased) {
+      const targetIdx = MathUtils.clamp((levelOneBased || 1) - 1, 0, CONFIG.BATCHES.length - 1);
+      this.batchIndex = targetIdx;
+      this.batchesCompleted = targetIdx;
+      this.score = 0;
+      this.peakPressure = 46;
+      this.endlessUnlocked = false;
+      this.lastPerformance = null;
+
+      this._resetLevelEntities();
       this.resetState('PLAYING');
+      this._captureLevelSnapshot();
+      this.updateState(0);
+      this.sound.playClang();
+      this.particles.spawnText(300, 310, `RESUMED LEVEL ${targetIdx + 1}`, '#ffd166');
+    }
+
+    restartLevel() {
+      const snap = this._levelSnapshot;
+      if (snap) {
+        this.batchIndex = snap.batchIndex;
+        this.batchesCompleted = snap.batchesCompleted;
+        this.endlessUnlocked = snap.endlessUnlocked;
+        this.score = snap.score;
+        this.peakPressure = snap.peakPressure;
+        this.lastPerformance = snap.lastPerformance ? { ...snap.lastPerformance } : null;
+      }
+
+      this._resetLevelEntities();
+      if (snap) {
+        this.conveyorDirection = snap.conveyorDirection || 1;
+      }
+      this.resetState('PLAYING');
+      if (snap && snap.activationCount) {
+        this.gameState.activationCount = { ...snap.activationCount };
+      }
+      this.updateState(0);
       this.sound.playClang();
       this.particles.spawnText(300, 310, `LEVEL ${this.batchesCompleted + 1} RESET`, '#ffd166');
     }
@@ -1915,6 +2063,8 @@
     startGame() {
       this.resetRun();
       this.resetState('PLAYING');
+      this._captureLevelSnapshot();
+      this.updateState(0);
       this.sound.playClang();
       this.particles.spawnText(300, 310, 'FURNACE IGNITED', '#ffd166');
     }
@@ -1923,14 +2073,19 @@
       this.endlessUnlocked = true;
       this.batchIndex = Math.max(5, this.batchIndex);
       this.smeltProgress = 0;
+      this.levelElapsed = 0;
+      this.accuracySum = 0;
+      this.accuracySamples = 0;
       this.integrity = Math.min(100, Math.max(40, this.integrity + 25));
       this.tankNetwork.initForLevel(this.batchIndex);
       this.shuttleCartCollider.active = true;
       this.reagentTimer = 5.0;
       this.leakSpawnCooldown = 7.5;
       this.batchBannerText = 'ENDLESS OVERDRIVE · SOLARIS +1';
-      this.batchBannerTimer = 2.4;
+      this.batchBannerSubtext = 'STRICT SPREAD <= 6 kPa · EARN GRADE S BONUSES';
+      this.batchBannerTimer = 2.6;
       this.state = 'PLAYING';
+      this._captureLevelSnapshot();
       this.updateState(0);
       this.sound.playClang();
     }
@@ -2410,12 +2565,21 @@
         allTanksSafe &&
         activeLeaks === 0;
 
+      // Pressure balancing accuracy & elapsed level timer
+      this.levelElapsed += dt;
+      const bandAcc = MathUtils.clamp(1 - deltaFromTarget / Math.max(8, halfBand * 1.85), 0, 1);
+      const spreadAcc = MathUtils.clamp(1 - this.tankNetwork.tankSpread / Math.max(12, eqTolerance * 2.6), 0, 1);
+      const sampleAcc = bandAcc * 0.65 + spreadAcc * 0.35;
+      this.accuracySum += sampleAcc * dt;
+      this.accuracySamples += dt;
+
       if (this.puzzleReady && !this._wasPuzzleReady) {
         this.balancePulseTimer = 0.95;
+        this.score += 25;
         this.sound.playEqualizedLock();
         this.particles.spawnSpark(974, 310, '#7ae582', 12);
         this.particles.spawnSpark(300, 344, '#ffd166', 10);
-        this.particles.spawnText(904, 152, 'BALANCED LOCK!', '#7ae582');
+        this.particles.spawnText(904, 152, 'BALANCED LOCK! +25', '#7ae582');
       } else if (this.puzzleReady && Math.random() < dt * 8) {
         this.particles.spawnSpark(974 + MathUtils.randRange(-14, 14), 310 + MathUtils.randRange(-24, 24), '#ffd166', 1);
       }
@@ -2551,19 +2715,16 @@
 
       // 8. Batch Completion & Final Level Victory Trigger
       if (this.smeltProgress >= 100) {
+        const clearedLevel = this.batchesCompleted + 1;
         if (this.batchesCompleted === 4 && !this.endlessUnlocked) {
           this.smeltProgress = 0;
           this.batchesCompleted = 5;
           this.batchIndex = 5;
-          this.score += 1500;
-          if (this.score > this.bestScore) {
-            this.bestScore = Math.floor(this.score);
-          }
-          this._saveBestScore();
+          const perf = this._evaluateLevelPerformance(clearedLevel, batch, true);
           this.sound.setContinuous(0, 0, 0, 0);
           this.sound.playBatchComplete(true);
           this.particles.spawnSpark(300, 360, '#ffd166', 32);
-          this.particles.spawnText(300, 295, 'FINAL CORE MASTERED +1500!', '#ffd166');
+          this.particles.spawnText(300, 295, `FINAL CORE MASTERED +${perf.totalBonus}!`, '#ffd166');
           this.state = 'VICTORY';
           this.updateState(dt);
           return;
@@ -2572,20 +2733,18 @@
         this.smeltProgress = 0;
         this.batchesCompleted += 1;
         this.batchIndex += 1;
-        const bonus = 350 + this.batchesCompleted * 150;
-        this.score += bonus;
+        const perf = this._evaluateLevelPerformance(clearedLevel, batch, false);
+        const bonus = perf.totalBonus;
+        this.levelElapsed = 0;
+        this.accuracySum = 0;
+        this.accuracySamples = 0;
         this.integrity = Math.min(100, this.integrity + 18);
-        this.batchBannerText = this.batchIndex === 1
-          ? `STARTER COMPLETE! +${bonus} · ALL 4 TANKS ONLINE`
-          : this.batchIndex === 2
-            ? `LEVEL 3 ONLINE! +${bonus} · MULTI-BELT NODE BAY`
-            : this.batchIndex === 4
-              ? `FINAL LEVEL · SOLARIS CORE! (SPREAD <= 6 kPa)`
-              : `BATCH ${String(this.batchesCompleted).padStart(2, '0')} POURED  +${bonus}`;
-        this.batchBannerTimer = 2.6;
+        this.batchBannerText = `LVL ${String(clearedLevel).padStart(2, '0')} CLEAR · GRADE ${perf.grade} · +${bonus}`;
+        this.batchBannerSubtext = `ACC ${perf.accuracyPct}% · ${perf.timeSec}s/${perf.parTime}s · BASE ${perf.baseBonus} + ACC ${perf.accuracyBonus} + TIME ${perf.timeBonus} + ACT ${perf.activationBonus}`;
+        this.batchBannerTimer = 3.4;
         this.sound.playBatchComplete();
         this.particles.spawnSpark(300, 360, '#ffd166', 24);
-        this.particles.spawnText(300, 295, `EQUALIZED! +${bonus}`, '#ffd166');
+        this.particles.spawnText(300, 295, `GRADE ${perf.grade}! +${bonus}`, '#ffd166');
         this.gameState.coolingTimers.slagQuench = 2.0;
         this.tankNetwork.initForLevel(this.batchIndex);
         this.shuttleCartCollider.active = this.batchIndex >= 2;
@@ -2595,6 +2754,7 @@
           this.leakSpawnCooldown = 8.5;
         }
         this.tankNetwork.onMechanismImpulse('batchCast', 4);
+        this._captureLevelSnapshot();
       }
 
       // 9. Best Score & Non-Graphic Blowout / Integrity Failure Game Over
@@ -2618,7 +2778,7 @@
         }
         this.state = 'GAME_OVER';
         this.shake = 12;
-        this._saveBestScore();
+        this._saveProgress();
         this.sound.setContinuous(0, 0, 0, 0);
         this.sound.playGameOver();
       }
@@ -5521,10 +5681,13 @@
 
     _drawBatchBanner(ctx, W) {
       const alpha = Math.min(1, this.sim.batchBannerTimer * 1.4);
+      const hasSub = Boolean(this.sim.batchBannerSubtext);
+      const bw = hasSub ? 560 : 460;
+      const bh = hasSub ? 56 : 44;
       ctx.save();
       ctx.globalAlpha = alpha;
-      ctx.fillStyle = 'rgba(20, 24, 32, 0.92)';
-      this._roundRect(ctx, W / 2 - 230, 92, 460, 44, 8);
+      ctx.fillStyle = 'rgba(20, 24, 32, 0.94)';
+      this._roundRect(ctx, W / 2 - bw / 2, 90, bw, bh, 8);
       ctx.fill();
       ctx.strokeStyle = '#ffd166';
       ctx.lineWidth = 2;
@@ -5533,7 +5696,13 @@
       ctx.fillStyle = '#ffd166';
       ctx.font = 'bold 16px Consolas, monospace';
       ctx.textAlign = 'center';
-      ctx.fillText(this.sim.batchBannerText, W / 2, 120);
+      ctx.fillText(this.sim.batchBannerText, W / 2, hasSub ? 114 : 118);
+
+      if (hasSub) {
+        ctx.fillStyle = '#9ee493';
+        ctx.font = 'bold 12px Consolas, monospace';
+        ctx.fillText(this.sim.batchBannerSubtext, W / 2, 134);
+      }
       ctx.restore();
     }
 
@@ -5668,8 +5837,10 @@
       ctx.fillStyle = 'rgba(9, 11, 16, 0.72)';
       ctx.fillRect(0, 0, W, H);
 
+      const prog = this.sim.progress || { bestScore: 0, highestLevel: 1, totalClears: 0, bestAccuracyPct: 0 };
+      const canContinue = prog.highestLevel > 1;
       const cw = 640;
-      const ch = 350;
+      const ch = 368;
       const cx = (W - cw) / 2;
       const cy = (H - ch) / 2;
 
@@ -5683,11 +5854,11 @@
       ctx.textAlign = 'center';
       ctx.fillStyle = '#ffd166';
       ctx.font = 'bold 34px Consolas, monospace';
-      ctx.fillText('CRUCIBLE MANOMETER', W / 2, cy + 64);
+      ctx.fillText('CRUCIBLE MANOMETER', W / 2, cy + 58);
 
       ctx.fillStyle = '#9aa5b4';
       ctx.font = '14px Consolas, monospace';
-      ctx.fillText('HIGH-PRESSURE ALCHEMICAL SMELTING', W / 2, cy + 92);
+      ctx.fillText('HIGH-PRESSURE ALCHEMICAL SMELTING', W / 2, cy + 84);
 
       const lines = [
         '• Open Tank Valves [1-4] & balance via Slag Trim [Z / X] + Siphon [G].',
@@ -5700,18 +5871,44 @@
       ctx.fillStyle = '#dde5ed';
       ctx.font = '14px Consolas, monospace';
       lines.forEach((line, i) => {
-        ctx.fillText(line, cx + 44, cy + 144 + i * 30);
+        ctx.fillText(line, cx + 44, cy + 128 + i * 28);
       });
 
-      // Start button hint
-      ctx.fillStyle = '#c5944c';
-      this._roundRect(ctx, W / 2 - 175, cy + 276, 350, 46, 8);
-      ctx.fill();
-
-      ctx.fillStyle = '#12161e';
-      ctx.font = 'bold 16px Consolas, monospace';
       ctx.textAlign = 'center';
-      ctx.fillText('CLICK OR PRESS SPACE TO IGNITE', W / 2, cy + 305);
+      ctx.fillStyle = '#8ecae6';
+      ctx.font = 'bold 12px Consolas, monospace';
+      ctx.fillText(
+        `SAVED PROGRESS · BEST ${prog.bestScore} · HIGHEST LVL ${prog.highestLevel} · CLEARS ${prog.totalClears} · TOP ACC ${prog.bestAccuracyPct || 0}%`,
+        W / 2,
+        cy + 258
+      );
+
+      if (canContinue) {
+        const { titleStart, titleContinue } = CONFIG.CONTROLS;
+        const hoverStart = MathUtils.pointInRect(this.input.pointer.x, this.input.pointer.y, titleStart);
+        const hoverCont = MathUtils.pointInRect(this.input.pointer.x, this.input.pointer.y, titleContinue);
+
+        ctx.fillStyle = hoverStart ? '#e0b068' : '#c5944c';
+        this._roundRect(ctx, titleStart.x, titleStart.y, titleStart.w, titleStart.h, 8);
+        ctx.fill();
+        ctx.fillStyle = '#12161e';
+        ctx.font = 'bold 15px Consolas, monospace';
+        ctx.fillText('NEW RUN [SPACE]', titleStart.x + titleStart.w * 0.5, titleStart.y + 28);
+
+        ctx.fillStyle = hoverCont ? '#9ef0a4' : '#7ae582';
+        this._roundRect(ctx, titleContinue.x, titleContinue.y, titleContinue.w, titleContinue.h, 8);
+        ctx.fill();
+        ctx.fillStyle = '#12161e';
+        ctx.fillText(`CONTINUE LVL ${prog.highestLevel} [L]`, titleContinue.x + titleContinue.w * 0.5, titleContinue.y + 28);
+      } else {
+        ctx.fillStyle = '#c5944c';
+        this._roundRect(ctx, W / 2 - 175, cy + 284, 350, 46, 8);
+        ctx.fill();
+
+        ctx.fillStyle = '#12161e';
+        ctx.font = 'bold 16px Consolas, monospace';
+        ctx.fillText('CLICK OR PRESS SPACE TO IGNITE', W / 2, cy + 313);
+      }
     }
 
     _drawPauseOverlay(ctx, W, H) {
@@ -5719,7 +5916,7 @@
       ctx.fillRect(0, 0, W, H);
 
       ctx.fillStyle = '#151922';
-      this._roundRect(ctx, W / 2 - 200, H / 2 - 90, 400, 180, 12);
+      this._roundRect(ctx, W / 2 - 220, H / 2 - 96, 440, 192, 12);
       ctx.fill();
       ctx.strokeStyle = '#c5944c';
       ctx.lineWidth = 2.5;
@@ -5728,13 +5925,15 @@
       ctx.textAlign = 'center';
       ctx.fillStyle = '#ffd166';
       ctx.font = 'bold 28px Consolas, monospace';
-      ctx.fillText('RIG PAUSED', W / 2, H / 2 - 22);
+      ctx.fillText('RIG PAUSED', W / 2, H / 2 - 28);
 
       ctx.fillStyle = '#cdd6e0';
       ctx.font = '14px Consolas, monospace';
-      ctx.fillText('Press [P] or Click to Resume', W / 2, H / 2 + 22);
+      ctx.fillText('Press [P] or Click to Resume', W / 2, H / 2 + 14);
+      ctx.fillStyle = '#8ecae6';
+      ctx.fillText('Press [R] to Restart Current Level', W / 2, H / 2 + 44);
       ctx.fillStyle = '#9aa5b4';
-      ctx.fillText('Press [R] to Restart Run', W / 2, H / 2 + 52);
+      ctx.fillText('Press [N] to Start New Run (Lvl 1)', W / 2, H / 2 + 72);
     }
 
     _drawBlowoutWarningOverlay(ctx, W, H) {
@@ -5799,13 +5998,19 @@
         cy + 86
       );
 
+      const prog = this.sim.progress || { highestLevel: 1 };
       ctx.fillStyle = '#e6c27a';
       ctx.font = '15px Consolas, monospace';
-      ctx.fillText(`LEVEL REACHED: ${this.sim.batchesCompleted + 1}   ·   FINAL SCORE: ${Math.floor(this.sim.score)}`, W / 2, cy + 128);
-      ctx.fillText(`PEAK PRESSURE: ${this.sim.peakPressure.toFixed(1)} kPa   ·   ACTIVATIONS: ${this.sim.gameState.activationCount.total}`, W / 2, cy + 158);
+      ctx.fillText(`LEVEL: ${this.sim.batchesCompleted + 1}   ·   FINAL SCORE: ${Math.floor(this.sim.score)}`, W / 2, cy + 122);
+      ctx.fillText(
+        `ACCURACY: ${this.sim.currentAccuracyPct}%   ·   TIME: ${Math.round(this.sim.levelElapsed)}s   ·   ACTS: ${this.sim.gameState.activationCount.total}`,
+        W / 2,
+        cy + 150
+      );
+      ctx.fillText(`PEAK PRESSURE: ${this.sim.peakPressure.toFixed(1)} kPa`, W / 2, cy + 178);
       ctx.fillStyle = '#ffd166';
-      ctx.font = 'bold 16px Consolas, monospace';
-      ctx.fillText(`BEST SCORE: ${Math.floor(this.sim.bestScore)}`, W / 2, cy + 194);
+      ctx.font = 'bold 15px Consolas, monospace';
+      ctx.fillText(`BEST SCORE: ${Math.floor(this.sim.bestScore)}   ·   HIGHEST LVL: ${prog.highestLevel}`, W / 2, cy + 206);
 
       // Recovery & Restart buttons
       const { retryLevel, newRun } = CONFIG.CONTROLS;
@@ -5847,30 +6052,48 @@
       ctx.stroke();
 
       const gs = this.sim.gameState;
+      const perf = this.sim.lastPerformance;
       ctx.textAlign = 'center';
       ctx.fillStyle = '#ffd166';
       ctx.font = 'bold 28px Consolas, monospace';
-      ctx.fillText('SOLARIS CORE POURED!', W / 2, cy + 54);
+      ctx.fillText('SOLARIS CORE POURED!', W / 2, cy + 52);
 
       ctx.fillStyle = '#7ae582';
       ctx.font = 'bold 14px Consolas, monospace';
-      ctx.fillText('FINAL LEVEL COMPLETE · ALL FOUNDRY SYSTEMS MASTERED', W / 2, cy + 84);
+      ctx.fillText(
+        perf
+          ? `GRADE ${perf.grade} · ACC ${perf.accuracyPct}% · CLEAR ${perf.timeSec}s/${perf.parTime}s · BONUS +${perf.totalBonus}`
+          : 'FINAL LEVEL COMPLETE · ALL FOUNDRY SYSTEMS MASTERED',
+        W / 2,
+        cy + 82
+      );
 
       ctx.fillStyle = '#e6c27a';
       ctx.font = '15px Consolas, monospace';
       ctx.fillText(
         `FINAL SCORE: ${Math.floor(this.sim.score)}   ·   BEST SCORE: ${Math.floor(this.sim.bestScore)}`,
         W / 2,
-        cy + 128
+        cy + 122
       );
+      if (perf) {
+        ctx.fillStyle = '#8ecae6';
+        ctx.font = '13px Consolas, monospace';
+        ctx.fillText(
+          `BREAKDOWN: BASE ${perf.baseBonus} + ACC ${perf.accuracyBonus} + TIME ${perf.timeBonus} + ACT ${perf.activationBonus}`,
+          W / 2,
+          cy + 150
+        );
+      }
+      ctx.fillStyle = '#e6c27a';
+      ctx.font = '14px Consolas, monospace';
       ctx.fillText(
         `MANO ACTIVATIONS: ${gs.activationCount.manometer}   ·   BELT REVERSALS: ${gs.activationCount.conveyorReversals}`,
         W / 2,
-        cy + 158
+        cy + 178
       );
       ctx.fillStyle = '#a7b4c4';
       ctx.font = '13px Consolas, monospace';
-      ctx.fillText(`PEAK CRUCIBLE PRESSURE: ${this.sim.peakPressure.toFixed(1)} kPa`, W / 2, cy + 190);
+      ctx.fillText(`PEAK CRUCIBLE PRESSURE: ${this.sim.peakPressure.toFixed(1)} kPa`, W / 2, cy + 206);
 
       const { retryLevel, newRun } = CONFIG.CONTROLS;
       const hoverEndless = MathUtils.pointInRect(this.input.pointer.x, this.input.pointer.y, retryLevel);
@@ -5988,9 +6211,12 @@
 
       const tol = sim.currentEqTolerance;
       const pct = Math.floor(prog.assay);
+      const elapsedSec = Math.floor(prog.levelElapsed || 0);
+      const parSec = Math.floor(prog.parTime || 65);
+      const accPct = Math.round(prog.accuracyPct == null ? 100 : prog.accuracyPct);
       this._setText(
         'objText',
-        `ASSAY ${pct}% · SPREAD ${prog.tankSpread.toFixed(1)}/${tol.toFixed(0)} kPa`
+        `ASSAY ${pct}% · ACC ${accPct}% · ${elapsedSec}/${parSec}s · Δ${prog.tankSpread.toFixed(1)}/${tol.toFixed(0)}`
       );
       if (this.el.assayFill) {
         const wStr = `${MathUtils.clamp(prog.assay, 0, 100).toFixed(1)}%`;
@@ -6004,7 +6230,8 @@
       this._setText('scoreVal', String(gs.score.current));
       this._setText('multBadge', `×${gs.score.multiplier}`);
       this._setClass('multBadge', gs.score.multiplier > 1 ? 'hud-pill state-warn' : 'hud-pill');
-      this._setText('bestVal', `BEST ${gs.score.best}`);
+      const gradeTag = gs.score.lastGrade && gs.score.lastGrade !== '-' ? ` · ${gs.score.lastGrade}` : '';
+      this._setText('bestVal', `BEST ${gs.score.best} · LVL${gs.score.highestLevel || 1}${gradeTag}`);
 
       this._setText('tankBlast', `B ${Math.round(tanks.blastTank.pressure)}`);
       this._setClass('tankBlast', this._tankClass(tanks.blastTank));
@@ -6156,6 +6383,15 @@
       }
 
       if (this.sim.state === 'TITLE') {
+        const canContinue = this.sim.progress && this.sim.progress.highestLevel > 1;
+        if (
+          canContinue &&
+          (this.input.consumeKeyPress('KeyL') ||
+            (clicked && MathUtils.pointInRect(px, py, CONFIG.CONTROLS.titleContinue)))
+        ) {
+          this.sim.startAtLevel(this.sim.progress.highestLevel);
+          return;
+        }
         if (clicked || this.input.consumeKeyPress('Space') || this.input.consumeKeyPress('Enter')) {
           this.sim.startGame();
         }
@@ -6206,6 +6442,8 @@
 
       if (this.sim.state === 'PAUSED') {
         if (this.input.consumeKeyPress('KeyR')) {
+          this.sim.restartLevel();
+        } else if (this.input.consumeKeyPress('KeyN')) {
           this.sim.startGame();
         } else if (clicked) {
           this.sim.togglePause();
