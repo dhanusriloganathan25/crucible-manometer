@@ -111,6 +111,19 @@
       pause: { x: 1158, y: 20, w: 46, h: 36 },
     },
 
+    // Playable industrial maintenance worker tuning & foundry floor boundaries
+    PLAYER: {
+      START_X: 520,
+      START_Y: 518,
+      MIN_X: 48,
+      MAX_X: 722,
+      MIN_Y: 478,
+      MAX_Y: 550,
+      MAX_SPEED: 235,
+      ACCEL: 1750,
+      FRICTION: 14,
+    },
+
     STORAGE_KEY: 'crucible_manometer_best_v1',
   });
 
@@ -486,10 +499,27 @@
       this.pointer.clicked = false;
     }
 
-    isHoldingBellows() {
+    getMovementVector() {
+      let dx = 0;
+      let dy = 0;
+      if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) dx -= 1;
+      if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) dx += 1;
+      if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) dy -= 1;
+      if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) dy += 1;
+
+      if (dx !== 0 && dy !== 0) {
+        const inv = 1 / Math.SQRT2;
+        dx *= inv;
+        dy *= inv;
+      }
+      return { dx, dy };
+    }
+
+    isHoldingBellows(player = null) {
+      const nearBellows = player && player.x < 245;
       const key =
-        this.keys.has('KeyW') ||
-        this.keys.has('ArrowUp');
+        this.keys.has('KeyQ') ||
+        (nearBellows && this.keys.has('KeyE'));
       const ptr =
         this.pointer.down &&
         MathUtils.pointInRect(this.pointer.x, this.pointer.y, CONFIG.CONTROLS.bellows);
@@ -497,14 +527,103 @@
     }
 
     isHoldingVent() {
-      const key =
-        this.keys.has('KeyS') ||
-        this.keys.has('ArrowDown') ||
-        this.keys.has('Space');
+      const key = this.keys.has('Space');
       const ptr =
         this.pointer.down &&
         MathUtils.pointInRect(this.pointer.x, this.pointer.y, CONFIG.CONTROLS.vent);
       return key || ptr;
+    }
+  }
+
+  /* ============================================================================
+   * 5B. PLAYABLE INDUSTRIAL MAINTENANCE WORKER CHARACTER
+   * ========================================================================== */
+  class WorkerPlayer {
+    constructor() {
+      this.reset();
+    }
+
+    reset() {
+      this.x = CONFIG.PLAYER.START_X;
+      this.y = CONFIG.PLAYER.START_Y;
+      this.vx = 0;
+      this.vy = 0;
+      this.facing = -1; // -1 = left (toward crucible), 1 = right
+      this.state = 'idle'; // 'idle' | 'walking'
+      this.animTime = 0;
+      this.walkCycle = 0;
+      this.speedRatio = 0;
+      this.workTimer = 0;
+      this._stepDustCooldown = 0;
+    }
+
+    triggerWorkAction(targetX = null) {
+      if (targetX !== null && Math.abs(targetX - this.x) > 4) {
+        this.facing = targetX >= this.x ? 1 : -1;
+      }
+      this.workTimer = 0.28;
+    }
+
+    update(dt, input, particles, canMove = true) {
+      this.animTime += dt;
+      this.workTimer = Math.max(0, this.workTimer - dt);
+      this._stepDustCooldown = Math.max(0, this._stepDustCooldown - dt);
+
+      const move = canMove ? input.getMovementVector() : { dx: 0, dy: 0 };
+
+      if (move.dx !== 0) {
+        this.facing = move.dx > 0 ? 1 : -1;
+        this.vx += move.dx * CONFIG.PLAYER.ACCEL * dt;
+      } else {
+        this.vx = MathUtils.lerp(this.vx, 0, Math.min(1, dt * CONFIG.PLAYER.FRICTION));
+      }
+
+      if (move.dy !== 0) {
+        this.vy += move.dy * CONFIG.PLAYER.ACCEL * dt;
+      } else {
+        this.vy = MathUtils.lerp(this.vy, 0, Math.min(1, dt * CONFIG.PLAYER.FRICTION));
+      }
+
+      // Clamp total velocity magnitude to MAX_SPEED
+      const speed = Math.hypot(this.vx, this.vy);
+      if (speed > CONFIG.PLAYER.MAX_SPEED) {
+        const scale = CONFIG.PLAYER.MAX_SPEED / speed;
+        this.vx *= scale;
+        this.vy *= scale;
+      }
+
+      // Snap tiny residual drift cleanly to zero
+      if (Math.abs(this.vx) < 2 && move.dx === 0) this.vx = 0;
+      if (Math.abs(this.vy) < 2 && move.dy === 0) this.vy = 0;
+
+      // Apply movement & enforce single-screen foundry deck boundaries
+      this.x = MathUtils.clamp(
+        this.x + this.vx * dt,
+        CONFIG.PLAYER.MIN_X,
+        CONFIG.PLAYER.MAX_X
+      );
+      this.y = MathUtils.clamp(
+        this.y + this.vy * dt,
+        CONFIG.PLAYER.MIN_Y,
+        CONFIG.PLAYER.MAX_Y
+      );
+
+      const finalSpeed = Math.hypot(this.vx, this.vy);
+      this.speedRatio = MathUtils.clamp(finalSpeed / CONFIG.PLAYER.MAX_SPEED, 0, 1);
+
+      if (this.speedRatio > 0.08) {
+        this.state = 'walking';
+        this.walkCycle += dt * (7.5 + this.speedRatio * 5.5);
+
+        if (particles && this._stepDustCooldown <= 0 && this.speedRatio > 0.45) {
+          particles.spawnSteam(this.x - this.facing * 6, this.y - 2, -this.vx * 0.15, -18, 3.5);
+          this._stepDustCooldown = 0.22;
+        }
+      } else {
+        this.state = 'idle';
+        // Smoothly settle walk phase toward neutral stance
+        this.walkCycle = MathUtils.lerp(this.walkCycle, Math.round(this.walkCycle / Math.PI) * Math.PI, Math.min(1, dt * 10));
+      }
     }
   }
 
@@ -551,6 +670,7 @@
       this.particles = particles;
       this.sound = sound;
       this.manometer = new ManometerModel();
+      this.player = new WorkerPlayer();
 
       this.bestScore = this._loadBestScore();
       this.state = 'TITLE'; // 'TITLE' | 'PLAYING' | 'PAUSED' | 'GAME_OVER'
@@ -616,6 +736,7 @@
       this.statusColor = '#7ae582';
 
       this.manometer.reset();
+      this.player.reset();
       this.particles.clear();
     }
 
@@ -669,6 +790,7 @@
           this.sound.playClang();
           this.particles.spawnSpark(leak.x, leak.y, '#ffd166', 14);
           this.particles.spawnText(leak.x, leak.y - 24, 'SEALED +55', '#80ed99');
+          this.player.triggerWorkAction(leak.x);
           sealed = true;
           if (viaKey) break; // F seals one leak per press
         }
@@ -683,6 +805,7 @@
         // Gentle idle oscillation on title screen
         this.pressure = 48 + Math.sin(this.time * 1.1) * 10;
         this.manometer.update(dt, this.pressure);
+        this.player.update(dt, input, null, false);
         this.bellowsPower = 0.25 + 0.15 * Math.sin(this.time * 2);
         if (Math.random() < dt * 4) {
           this.particles.spawnBubble(MathUtils.randRange(225, 375), 390, '#ffba52');
@@ -700,8 +823,11 @@
 
       const batch = this.currentBatch;
 
+      // 0. Update Playable Maintenance Worker (WASD / Arrow movement within foundry bounds)
+      this.player.update(dt, input, this.particles, true);
+
       // 1. Controls: Bellows & Vent
-      const holdingBellows = input.isHoldingBellows();
+      const holdingBellows = input.isHoldingBellows(this.player);
       const holdingVent = input.isHoldingVent();
 
       this.bellowsPower = MathUtils.lerp(
@@ -963,6 +1089,7 @@
       this._drawFurnaceAndCrucible(ctx);
       this._drawBourdonGauge(ctx, 605, 200, 62);
       this._drawUTubeManometer(ctx);
+      this._drawWorker(ctx);
       this._drawWarningLights(ctx);
       this._drawInteractiveControls(ctx);
       this._drawParticles(ctx);
@@ -1186,11 +1313,11 @@
         ctx.stroke();
       }
 
-      // LEFT AIR-BLAST PRESSURE TANK (x=38..126, y=248..532)
+      // LEFT AIR-BLAST PRESSURE TANK (x=40..126, y=244..464)
       const tx = 40;
-      const ty = 252;
+      const ty = 244;
       const tw = 86;
-      const th = 268;
+      const th = 224;
 
       const tankGrad = ctx.createLinearGradient(tx, 0, tx + tw, 0);
       tankGrad.addColorStop(0, '#202630');
@@ -1206,7 +1333,7 @@
       ctx.stroke();
 
       // Tank welded steel bands
-      for (const bandY of [ty + 46, ty + 134, ty + 216]) {
+      for (const bandY of [ty + 42, ty + 114, ty + 178]) {
         ctx.fillStyle = '#3b4352';
         ctx.fillRect(tx - 2, bandY, tw + 4, 10);
         ctx.strokeStyle = '#151920';
@@ -1214,21 +1341,21 @@
         ctx.strokeRect(tx - 2, bandY, tw + 4, 10);
       }
 
-      // Tank legs down to platform
+      // Tank legs down to back plinth of floor deck
       ctx.fillStyle = '#252c36';
-      ctx.fillRect(tx + 12, ty + th - 12, 12, 34);
-      ctx.fillRect(tx + tw - 24, ty + th - 12, 12, 34);
+      ctx.fillRect(tx + 12, ty + th - 10, 12, 22);
+      ctx.fillRect(tx + tw - 24, ty + th - 10, 12, 22);
 
       // Tank stencil & mini dial
       ctx.fillStyle = '#d8b467';
       ctx.font = 'bold 10px Consolas, monospace';
       ctx.textAlign = 'center';
-      ctx.fillText('BLAST', tx + tw / 2, ty + 88);
-      ctx.fillText('TANK-01', tx + tw / 2, ty + 101);
+      ctx.fillText('BLAST', tx + tw / 2, ty + 76);
+      ctx.fillText('TANK-01', tx + tw / 2, ty + 89);
 
       ctx.fillStyle = '#11151c';
       ctx.beginPath();
-      ctx.arc(tx + tw / 2, ty + 178, 16, 0, Math.PI * 2);
+      ctx.arc(tx + tw / 2, ty + 150, 15, 0, Math.PI * 2);
       ctx.fill();
       ctx.strokeStyle = '#b58942';
       ctx.lineWidth = 2;
@@ -1237,18 +1364,18 @@
       ctx.strokeStyle = '#ffd166';
       ctx.lineWidth = 2;
       ctx.beginPath();
-      ctx.moveTo(tx + tw / 2, ty + 178);
-      ctx.lineTo(tx + tw / 2 + Math.cos(tAngle) * 11, ty + 178 + Math.sin(tAngle) * 11);
+      ctx.moveTo(tx + tw / 2, ty + 150);
+      ctx.lineTo(tx + tw / 2 + Math.cos(tAngle) * 10, ty + 150 + Math.sin(tAngle) * 10);
       ctx.stroke();
 
-      // TWIN AUXILIARY CONDENSER TANKS (x=642..730, y=322..456)
+      // TWIN AUXILIARY CONDENSER TANKS (x=644..730, y=310..414)
       for (const [cx, label] of [[644, 'N2'], [692, 'HG']]) {
         const cGrad = ctx.createLinearGradient(cx, 0, cx + 38, 0);
         cGrad.addColorStop(0, '#28313d');
         cGrad.addColorStop(0.35, '#59677b');
         cGrad.addColorStop(1, '#1b2029');
         ctx.fillStyle = cGrad;
-        this._roundRect(ctx, cx, 322, 38, 134, 16);
+        this._roundRect(ctx, cx, 310, 38, 104, 15);
         ctx.fill();
         ctx.strokeStyle = '#11151b';
         ctx.lineWidth = 2;
@@ -1256,12 +1383,12 @@
 
         // Brass collar & warning stripe
         ctx.fillStyle = '#b58441';
-        ctx.fillRect(cx + 8, 314, 22, 10);
+        ctx.fillRect(cx + 8, 302, 22, 10);
         ctx.fillStyle = label === 'HG' ? 'rgba(230, 57, 70, 0.65)' : 'rgba(76, 201, 240, 0.55)';
-        ctx.fillRect(cx + 2, 356, 34, 8);
+        ctx.fillRect(cx + 2, 338, 34, 8);
         ctx.fillStyle = '#e5dcc8';
         ctx.font = 'bold 10px Consolas, monospace';
-        ctx.fillText(label, cx + 19, 405);
+        ctx.fillText(label, cx + 19, 378);
       }
     }
 
@@ -1321,12 +1448,12 @@
       ctx.fillRect(58, 148, 8, 34);
       ctx.fillRect(194, 148, 8, 34);
 
-      // 2. Lower Ingot Output Conveyor (x=472..736, y=472)
-      drawBelt(472, 472, 264, 18, 28, 1, '#c89242');
-      // Conveyor legs to platform
+      // 2. Lower Ingot Output Conveyor (x=472..736, y=424)
+      drawBelt(472, 424, 264, 18, 28, 1, '#c89242');
+      // Conveyor legs down to floor plinth
       ctx.fillStyle = '#2d3440';
-      ctx.fillRect(496, 490, 10, 56);
-      ctx.fillRect(702, 490, 10, 56);
+      ctx.fillRect(496, 442, 10, 30);
+      ctx.fillRect(702, 442, 10, 30);
     }
 
     _drawMetalPlatformsAndSlagChannel(ctx) {
@@ -1349,7 +1476,36 @@
       }
       ctx.stroke();
 
-      // 2. Main Steel Floor Deck Platform (y=544..558)
+      // 2. Main 2.5D Steel Floor Deck Platform (y=464..558)
+      const deckGrad = ctx.createLinearGradient(0, 464, 0, 548);
+      deckGrad.addColorStop(0, '#1e242e');
+      deckGrad.addColorStop(0.5, '#29313e');
+      deckGrad.addColorStop(1, '#313a48');
+      ctx.fillStyle = deckGrad;
+      ctx.fillRect(18, 464, 736, 94);
+
+      // Perspective steel plate seams across the walkable foundry deck
+      ctx.strokeStyle = 'rgba(130, 150, 180, 0.14)';
+      ctx.lineWidth = 1.5;
+      for (let gx = 48; gx <= 720; gx += 68) {
+        const topX = 380 + (gx - 380) * 0.88;
+        ctx.beginPath();
+        ctx.moveTo(topX, 464);
+        ctx.lineTo(gx, 546);
+        ctx.stroke();
+      }
+      for (const gy of [488, 516]) {
+        ctx.beginPath();
+        ctx.moveTo(20, gy);
+        ctx.lineTo(752, gy);
+        ctx.stroke();
+      }
+
+      // Back wall baseboard curb
+      ctx.fillStyle = '#181d26';
+      ctx.fillRect(18, 462, 736, 6);
+
+      // Front steel edge beam & hazard trim (y=544..558)
       ctx.fillStyle = '#2b323f';
       ctx.fillRect(18, 544, 736, 14);
       ctx.strokeStyle = '#10141a';
@@ -1595,16 +1751,16 @@
         ctx.fillText(fr.spec.symbol, fr.x, fr.y + 3.5);
       }
 
-      // Animated Accordion Bellows feeding the Furnace Hearth (x=130..180, y=474..534)
+      // Animated Accordion Bellows feeding the Furnace Hearth (x=130..180, y=432..480)
       const compress = this.sim.bellowsPower * 14;
       const bLeft = 130 + compress * 0.5;
       const bRight = 180;
       ctx.fillStyle = '#5a3a22';
       ctx.beginPath();
-      ctx.moveTo(bLeft, 480);
-      ctx.lineTo(bRight, 492);
-      ctx.lineTo(bRight, 518);
-      ctx.lineTo(bLeft, 530);
+      ctx.moveTo(bLeft, 436);
+      ctx.lineTo(bRight, 446);
+      ctx.lineTo(bRight, 470);
+      ctx.lineTo(bLeft, 480);
       ctx.closePath();
       ctx.fill();
       ctx.strokeStyle = '#24160b';
@@ -1615,45 +1771,45 @@
       ctx.lineWidth = 1.5;
       for (let i = 1; i <= 3; i++) {
         const px = MathUtils.lerp(bLeft, bRight, i / 4);
-        const halfH = MathUtils.lerp(24, 14, i / 4);
+        const halfH = MathUtils.lerp(20, 12, i / 4);
         ctx.beginPath();
-        ctx.moveTo(px, 505 - halfH);
-        ctx.lineTo(px, 505 + halfH);
+        ctx.moveTo(px, 458 - halfH);
+        ctx.lineTo(px, 458 + halfH);
         ctx.stroke();
       }
       // Blast tuyere nozzle into firebox
       ctx.fillStyle = '#4e5868';
-      ctx.fillRect(176, 499, 18, 12);
+      ctx.fillRect(176, 453, 18, 10);
 
       // Slag Tap Spout & Molten Trickle on right flank into the Floor Slag Trench
       ctx.fillStyle = '#3b4250';
       ctx.beginPath();
-      ctx.moveTo(404, 424);
-      ctx.lineTo(438, 440);
-      ctx.lineTo(438, 450);
-      ctx.lineTo(398, 438);
+      ctx.moveTo(404, 412);
+      ctx.lineTo(438, 426);
+      ctx.lineTo(438, 436);
+      ctx.lineTo(398, 424);
       ctx.closePath();
       ctx.fill();
       ctx.strokeStyle = '#181c24';
       ctx.lineWidth = 1.5;
       ctx.stroke();
 
-      // Glowing molten slag stream pouring from spout into trench (x=434, y=446..562)
+      // Glowing molten slag stream pouring from spout into trench (x=434, y=432..562)
       const streamPulse = 2.6 + Math.sin(this.sim.time * 12) * 0.8;
-      const streamGrad = ctx.createLinearGradient(434, 446, 434, 562);
+      const streamGrad = ctx.createLinearGradient(434, 432, 434, 562);
       streamGrad.addColorStop(0, '#ffd166');
       streamGrad.addColorStop(0.5, '#ff6b1a');
       streamGrad.addColorStop(1, '#e63900');
       ctx.strokeStyle = streamGrad;
       ctx.lineWidth = streamPulse;
       ctx.beginPath();
-      ctx.moveTo(435, 446);
-      ctx.quadraticCurveTo(438, 504, 434, 562);
+      ctx.moveTo(435, 432);
+      ctx.quadraticCurveTo(438, 496, 434, 562);
       ctx.stroke();
 
       // Furnace Structural Steel Buttress Pillars & Hearth Frame
       ctx.fillStyle = '#1a1f28';
-      this._roundRect(ctx, 174, 462, 252, 84, 8);
+      this._roundRect(ctx, 174, 430, 252, 56, 8);
       ctx.fill();
       ctx.strokeStyle = '#525d70';
       ctx.lineWidth = 2.5;
@@ -1661,7 +1817,7 @@
 
       // Brick-lined Firebox Arched Opening
       ctx.fillStyle = '#100c0b';
-      this._roundRect(ctx, 198, 474, 204, 56, 14);
+      this._roundRect(ctx, 198, 438, 204, 40, 12);
       ctx.fill();
       ctx.strokeStyle = '#734c29';
       ctx.lineWidth = 2;
@@ -1670,28 +1826,28 @@
       // Iron tie-rod braces flanking crucible
       for (const rx of [180, 412]) {
         ctx.fillStyle = '#353d4b';
-        ctx.fillRect(rx, 260, 8, 206);
+        ctx.fillRect(rx, 260, 8, 176);
         ctx.strokeStyle = '#151920';
         ctx.lineWidth = 1;
-        ctx.strokeRect(rx, 260, 8, 206);
+        ctx.strokeRect(rx, 260, 8, 176);
       }
 
       // Flame intensity
       const flamePower = MathUtils.clamp(0.35 + this.sim.bellowsPower * 0.75 - this.sim.ventOpen * 0.2, 0.15, 1.15);
       for (let i = -2; i <= 2; i++) {
         const fx = cx + i * 32;
-        const flicker = Math.sin(this.sim.time * 18 + i * 2.1) * 6;
-        const fh = (34 + flicker) * flamePower;
+        const flicker = Math.sin(this.sim.time * 18 + i * 2.1) * 5;
+        const fh = (26 + flicker) * flamePower;
 
-        const flameGrad = ctx.createLinearGradient(fx, 515, fx, 515 - fh);
+        const flameGrad = ctx.createLinearGradient(fx, 474, fx, 474 - fh);
         flameGrad.addColorStop(0, this.sim.bellowsPower > 0.35 ? '#3a86ff' : '#ff5400');
         flameGrad.addColorStop(0.55, '#ff9e00');
         flameGrad.addColorStop(1, '#fff3b0');
 
         ctx.fillStyle = flameGrad;
         ctx.beginPath();
-        ctx.moveTo(fx - 15, 518);
-        ctx.quadraticCurveTo(fx, 518 - fh * 1.35, fx + 15, 518);
+        ctx.moveTo(fx - 14, 474);
+        ctx.quadraticCurveTo(fx, 474 - fh * 1.35, fx + 14, 474);
         ctx.closePath();
         ctx.fill();
       }
@@ -1707,8 +1863,8 @@
       ctx.beginPath();
       ctx.moveTo(186, 256);
       ctx.lineTo(414, 256);
-      ctx.lineTo(396, 446);
-      ctx.quadraticCurveTo(300, 476, 204, 446);
+      ctx.lineTo(396, 424);
+      ctx.quadraticCurveTo(300, 446, 204, 424);
       ctx.closePath();
       ctx.fill();
       ctx.strokeStyle = '#8b6a3e';
@@ -1725,43 +1881,43 @@
 
       // Viewport Window into Molten Crucible Bath
       ctx.save();
-      this._roundRect(ctx, 206, 304, 188, 126, 16);
+      this._roundRect(ctx, 206, 300, 188, 112, 16);
       ctx.clip();
 
       // Dark interior above molten line
       ctx.fillStyle = '#120d0c';
-      ctx.fillRect(206, 304, 188, 126);
+      ctx.fillRect(206, 300, 188, 112);
 
       // Molten alloy surface wave
-      const surfaceY = 352;
-      const moltenGrad = ctx.createLinearGradient(0, surfaceY - 10, 0, 430);
+      const surfaceY = 344;
+      const moltenGrad = ctx.createLinearGradient(0, surfaceY - 10, 0, 414);
       moltenGrad.addColorStop(0, batch.moltenCore);
       moltenGrad.addColorStop(0.35, batch.moltenColor);
       moltenGrad.addColorStop(1, '#7a1c08');
 
       ctx.fillStyle = moltenGrad;
       ctx.beginPath();
-      ctx.moveTo(204, 432);
+      ctx.moveTo(204, 416);
       ctx.lineTo(204, surfaceY);
       const agitate = 2.5 + this.sim.bellowsPower * 4 + (this.sim.pressure > 85 ? 4 : 0);
       for (let x = 206; x <= 396; x += 10) {
         const wy = surfaceY + Math.sin(x * 0.06 + this.sim.time * 5.2) * agitate;
         ctx.lineTo(x, wy);
       }
-      ctx.lineTo(396, 432);
+      ctx.lineTo(396, 416);
       ctx.closePath();
       ctx.fill();
 
       // Glass window highlight
       ctx.fillStyle = 'rgba(255, 255, 255, 0.06)';
-      ctx.fillRect(216, 310, 22, 112);
+      ctx.fillRect(216, 306, 22, 100);
 
       ctx.restore();
 
       // Window brass bezel
       ctx.strokeStyle = '#c9974c';
       ctx.lineWidth = 3;
-      this._roundRect(ctx, 206, 304, 188, 126, 16);
+      this._roundRect(ctx, 206, 300, 188, 112, 16);
       ctx.stroke();
 
       // Crucible badge text
@@ -2035,6 +2191,162 @@
       ctx.fillText(this.sim.statusLabel, boardX + boardW - 42, boardY + 535);
     }
 
+    _drawWorker(ctx) {
+      const p = this.sim.player;
+      const isWalking = p.state === 'walking';
+      const depthT = MathUtils.clamp(
+        (p.y - CONFIG.PLAYER.MIN_Y) / (CONFIG.PLAYER.MAX_Y - CONFIG.PLAYER.MIN_Y),
+        0,
+        1
+      );
+      const depthScale = MathUtils.lerp(0.94, 1.05, depthT);
+
+      const stride = isWalking ? Math.sin(p.walkCycle) * p.speedRatio : 0;
+      const walkBob = isWalking ? Math.abs(Math.cos(p.walkCycle)) * 3.2 * p.speedRatio : 0;
+      const idleBreath = !isWalking ? Math.sin(p.animTime * 3.1) * 1.3 : 0;
+      const swing = p.workTimer > 0 ? Math.sin((p.workTimer / 0.28) * Math.PI) * 1.15 : 0;
+
+      ctx.save();
+      ctx.translate(p.x, p.y);
+
+      // Soft floor shadow
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.45)';
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 17 * depthScale, 5.5 * depthScale, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Apply facing flip & 2.5D depth scale
+      ctx.scale(p.facing * depthScale, depthScale);
+
+      // Headlamp subtle cone in facing direction
+      const beam = ctx.createRadialGradient(10, -48 - walkBob + idleBreath, 2, 46, -42, 48);
+      beam.addColorStop(0, 'rgba(255, 240, 180, 0.22)');
+      beam.addColorStop(1, 'rgba(255, 240, 180, 0)');
+      ctx.fillStyle = beam;
+      ctx.beginPath();
+      ctx.moveTo(8, -49 - walkBob + idleBreath);
+      ctx.lineTo(64, -64);
+      ctx.lineTo(64, -22);
+      ctx.closePath();
+      ctx.fill();
+
+      const bodyY = -walkBob + idleBreath * 0.6;
+
+      // Back Leg & Steel-Toed Boot
+      const backLegX = -stride * 8;
+      const backLift = isWalking ? Math.max(0, -Math.cos(p.walkCycle)) * 4 * p.speedRatio : 0;
+      ctx.fillStyle = '#1b283d';
+      ctx.fillRect(backLegX - 5, -20 - backLift, 8, 16);
+      ctx.fillStyle = '#1d222b';
+      this._roundRect(ctx, backLegX - 5, -6 - backLift, 12, 6, 2);
+      ctx.fill();
+
+      // Back Arm
+      ctx.save();
+      ctx.translate(-3, bodyY - 34);
+      ctx.rotate(-stride * 0.45);
+      ctx.fillStyle = '#243652';
+      this._roundRect(ctx, -3, 0, 7, 17, 3);
+      ctx.fill();
+      ctx.fillStyle = '#8b5a2b';
+      ctx.beginPath();
+      ctx.arc(0.5, 17, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      // Front Leg & Steel-Toed Boot
+      const frontLegX = stride * 8;
+      const frontLift = isWalking ? Math.max(0, Math.cos(p.walkCycle)) * 4 * p.speedRatio : 0;
+      ctx.fillStyle = '#253856';
+      ctx.fillRect(frontLegX - 4, -20 - frontLift, 8, 16);
+      ctx.fillStyle = '#242a36';
+      this._roundRect(ctx, frontLegX - 4, -6 - frontLift, 13, 6, 2);
+      ctx.fill();
+      // Brass toe cap
+      ctx.fillStyle = '#b58441';
+      ctx.fillRect(frontLegX + 5, -5 - frontLift, 4, 4);
+
+      // Torso: Industrial Indigo Coveralls + Safety Straps
+      ctx.fillStyle = '#2b4162';
+      this._roundRect(ctx, -10, bodyY - 39, 20, 22, 4);
+      ctx.fill();
+      ctx.strokeStyle = '#141e2e';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      // High-visibility safety stripe & brass harness buckles
+      ctx.fillStyle = '#f4a261';
+      ctx.fillRect(-9, bodyY - 26, 18, 4);
+      ctx.fillStyle = '#ffd166';
+      ctx.fillRect(-6, bodyY - 38, 3, 12);
+      ctx.fillRect(3, bodyY - 38, 3, 12);
+
+      // Head & Welding Goggles
+      const headY = bodyY - 48 + idleBreath * 0.4;
+      ctx.fillStyle = '#e5b899';
+      ctx.beginPath();
+      ctx.arc(0, headY, 8.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#3a271c';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+
+      // Goggles strap & cyan lens
+      ctx.fillStyle = '#222834';
+      ctx.fillRect(-8, headY - 3, 17, 4.5);
+      ctx.fillStyle = '#4cc9f0';
+      ctx.fillRect(1, headY - 2.5, 6.5, 3.5);
+
+      // Yellow Industrial Hard Hat + Headlamp
+      ctx.fillStyle = '#f5b700';
+      ctx.beginPath();
+      ctx.arc(0, headY - 3, 10, Math.PI, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = '#6b4c00';
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+      // Hard hat brim
+      ctx.fillStyle = '#e0a400';
+      this._roundRect(ctx, -10, headY - 4, 23, 3.5, 1.5);
+      ctx.fill();
+      // Headlamp housing & bulb
+      ctx.fillStyle = '#2b323e';
+      ctx.fillRect(5, headY - 10, 5, 5);
+      ctx.fillStyle = '#fff5b8';
+      ctx.beginPath();
+      ctx.arc(10, headY - 7.5, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Front Arm + Heavy Pipe Wrench
+      ctx.save();
+      ctx.translate(2, bodyY - 34);
+      ctx.rotate(stride * 0.45 - swing);
+      ctx.fillStyle = '#314a70';
+      this._roundRect(ctx, -3, 0, 7, 16, 3);
+      ctx.fill();
+      // Leather glove
+      ctx.fillStyle = '#9c6633';
+      ctx.beginPath();
+      ctx.arc(0.5, 16, 3.8, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Steel & Brass Pipe Wrench held in hand
+      ctx.save();
+      ctx.translate(2, 16);
+      ctx.rotate(0.45);
+      ctx.fillStyle = '#8b95a5';
+      ctx.fillRect(-2, -14, 4, 20);
+      // Wrench jaw
+      ctx.fillStyle = '#c9974c';
+      ctx.fillRect(-3, -18, 9, 5);
+      ctx.fillRect(2, -14, 4, 3);
+      ctx.restore();
+      ctx.restore();
+
+      ctx.restore();
+    }
+
     _drawInteractiveControls(ctx) {
       const { bellows, vent, seal } = CONFIG.CONTROLS;
       const activeLeaks = this.sim.leaks.filter((l) => l.active).length;
@@ -2043,7 +2355,7 @@
         ctx,
         bellows,
         'STOKE BELLOWS',
-        'HOLD [W / ↑]',
+        'HOLD [Q] / CLICK',
         this.sim.bellowsPower > 0.2,
         '#ff9f1c'
       );
@@ -2052,7 +2364,7 @@
         ctx,
         vent,
         'RELIEF VENT',
-        'HOLD [S / SPACE]',
+        'HOLD [SPACE] / CLICK',
         this.sim.ventOpen > 0.2,
         '#4cc9f0'
       );
@@ -2223,7 +2535,7 @@
       ctx.font = '12px Consolas, monospace';
       ctx.textAlign = 'center';
       ctx.fillText(
-        '[W / ↑] Stoke Bellows   ·   [S / ↓ / SPACE] Relief Vent   ·   [CLICK LEAK / F] Seal Pipe   ·   [P] Pause   ·   [M] Mute',
+        '[WASD / ARROWS] Move Worker   ·   [Q] Stoke Bellows   ·   [SPACE] Relief Vent   ·   [F / CLICK] Seal Leak   ·   [P] Pause   ·   [M] Mute',
         W / 2,
         H - 18
       );
@@ -2273,10 +2585,10 @@
       ctx.fillText('HIGH-PRESSURE ALCHEMICAL SMELTING', W / 2, cy + 92);
 
       const lines = [
+        '• Move the maintenance worker with [WASD] or [ARROW KEYS].',
         '• Keep the U-Tube mercury meniscus inside the glowing GREEN BAND.',
-        '• Hold [W / ↑] or STOKE BELLOWS to raise heat and pressure.',
-        '• Hold [S / SPACE] or RELIEF VENT to bleed dangerous pressure.',
-        '• Click glowing PIPE LEAKS (or press [F]) to seal ruptures fast.',
+        '• Hold [Q] (or STOKE BELLOWS) to raise heat and pressure.',
+        '• Hold [SPACE] (or RELIEF VENT) to vent excess; press [F] to seal leaks.',
       ];
 
       ctx.textAlign = 'left';
@@ -2456,9 +2768,12 @@
         return;
       }
 
-      // Active gameplay discrete actions: Seal Leaks ([F] or clicking leak or seal button)
-      if (this.input.consumeKeyPress('KeyF')) {
-        this.sim.sealLeakAt(0, 0, true);
+      // Active gameplay discrete actions: Seal Leaks ([F] / [E] or clicking leak or seal button)
+      if (this.input.consumeKeyPress('KeyF') || (this.input.consumeKeyPress('KeyE') && this.sim.player.x >= 245)) {
+        const sealed = this.sim.sealLeakAt(0, 0, true);
+        if (!sealed) {
+          this.sim.player.triggerWorkAction();
+        }
       } else if (clicked) {
         if (MathUtils.pointInRect(px, py, CONFIG.CONTROLS.seal)) {
           this.sim.sealLeakAt(0, 0, true);
