@@ -2128,6 +2128,7 @@
       }
 
       this._resetLevelEntities();
+      this.transitionAlpha = 0.45;
       if (snap) {
         this.conveyorDirection = snap.conveyorDirection || 1;
       }
@@ -6633,6 +6634,10 @@
       ctx.fillStyle = '#e6c27a';
       ctx.font = 'bold 14px Consolas, monospace';
       ctx.fillText('NEW RUN [R]', newRun.x + newRun.w * 0.5, newRun.y + 28);
+
+      ctx.fillStyle = '#8e9bae';
+      ctx.font = '11px Consolas, monospace';
+      ctx.fillText('Press [B] or [ESC] to Return to Main Menu', W / 2, cy + 308);
     }
 
     _drawCelebrationRings(ctx, cx, cy, animT, primaryCol, accentCol) {
@@ -7339,7 +7344,9 @@
       }
 
       if (this.sim.state === 'GAME_OVER') {
-        if (
+        if (this.input.consumeKeyPress('KeyB') || this.input.consumeKeyPress('Escape')) {
+          this.sim.returnToMenu();
+        } else if (
           this.input.consumeKeyPress('KeyR') ||
           (clicked && MathUtils.pointInRect(px, py, CONFIG.CONTROLS.newRun))
         ) {
