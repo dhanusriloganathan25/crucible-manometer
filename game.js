@@ -113,16 +113,35 @@
 
     // Playable industrial maintenance worker tuning & foundry floor boundaries
     PLAYER: {
-      START_X: 520,
-      START_Y: 518,
-      MIN_X: 48,
-      MAX_X: 722,
-      MIN_Y: 478,
-      MAX_Y: 550,
+      START_X: 510,
+      START_Y: 530,
+      MIN_X: 28,
+      MAX_X: 740,
+      MIN_Y: 462,
+      MAX_Y: 554,
+      FOOT_WIDTH: 22,
+      FOOT_HEIGHT: 12,
+      SPRITE_WIDTH: 24,
+      SPRITE_HEIGHT: 58,
       MAX_SPEED: 235,
       ACCEL: 1750,
       FRICTION: 14,
     },
+
+    // Solid foundry AABB colliders (walls, platforms, tanks, machinery, obstacles)
+    FOUNDRY_COLLIDERS: [
+      { kind: 'wall', label: 'LEFT WALL', x: 18, y: 78, w: 18, h: 480 },
+      { kind: 'wall', label: 'MANOMETER WALL', x: 736, y: 78, w: 506, h: 594 },
+      { kind: 'wall', label: 'BACK WALL', x: 18, y: 78, w: 736, h: 386 },
+      { kind: 'platform', label: 'SLAG TRENCH CURB', x: 18, y: 552, w: 736, h: 32 },
+      { kind: 'platform', label: 'CONVEYOR PLINTH', x: 490, y: 464, w: 226, h: 16 },
+      { kind: 'tank', label: 'BLAST TANK-01', x: 40, y: 458, w: 86, h: 32 },
+      { kind: 'tank', label: 'RESERVE TANK', x: 668, y: 492, w: 48, h: 24 },
+      { kind: 'machinery', label: 'AIR BELLOWS', x: 128, y: 458, w: 50, h: 32 },
+      { kind: 'machinery', label: 'BLAST FURNACE', x: 178, y: 458, w: 246, h: 36 },
+      { kind: 'obstacle', label: 'SLAG BOLLARD', x: 424, y: 484, w: 26, h: 22 },
+      { kind: 'obstacle', label: 'SUPPLY CRATE', x: 566, y: 502, w: 48, h: 22 },
+    ],
 
     STORAGE_KEY: 'crucible_manometer_best_v1',
   });
@@ -147,6 +166,76 @@
       return Math.hypot(x2 - x1, y2 - y1);
     },
   };
+
+  /* ============================================================================
+   * 2B. REUSABLE SPRITE BOUNDING-BOX COLLISION SYSTEM (AABB)
+   * ========================================================================== */
+  class CollisionSystem {
+    static createBox(x, y, w, h, kind = 'solid', label = '') {
+      return { x, y, w, h, kind, label };
+    }
+
+    static intersects(a, b) {
+      return (
+        a.x < b.x + b.w &&
+        a.x + a.w > b.x &&
+        a.y < b.y + b.h &&
+        a.y + a.h > b.y
+      );
+    }
+
+    static getEntityBounds(entity) {
+      return typeof entity.getBounds === 'function' ? entity.getBounds() : entity;
+    }
+
+    static resolveMovement(entity, dx, dy, colliders) {
+      const result = { hitX: false, hitY: false, hits: [] };
+      const maxStep = 4;
+      const steps = Math.max(1, Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)) / maxStep));
+      const stepX = dx / steps;
+      const stepY = dy / steps;
+
+      for (let s = 0; s < steps; s++) {
+        // Resolve X axis first for clean sliding along solid edges
+        if (stepX !== 0) {
+          entity.x += stepX;
+          let boxX = CollisionSystem.getEntityBounds(entity);
+          for (const solid of colliders) {
+            if (!CollisionSystem.intersects(boxX, solid)) continue;
+            if (stepX > 0) {
+              entity.x = solid.x - boxX.w * 0.5;
+            } else {
+              entity.x = solid.x + solid.w + boxX.w * 0.5;
+            }
+            entity.vx = 0;
+            result.hitX = true;
+            if (!result.hits.includes(solid)) result.hits.push(solid);
+            boxX = CollisionSystem.getEntityBounds(entity);
+          }
+        }
+
+        // Resolve Y axis second
+        if (stepY !== 0) {
+          entity.y += stepY;
+          let boxY = CollisionSystem.getEntityBounds(entity);
+          for (const solid of colliders) {
+            if (!CollisionSystem.intersects(boxY, solid)) continue;
+            if (stepY > 0) {
+              entity.y = solid.y;
+            } else {
+              entity.y = solid.y + solid.h + boxY.h;
+            }
+            entity.vy = 0;
+            result.hitY = true;
+            if (!result.hits.includes(solid)) result.hits.push(solid);
+            boxY = CollisionSystem.getEntityBounds(entity);
+          }
+        }
+      }
+
+      return result;
+    }
+  }
 
   /* ============================================================================
    * 3. PROCEDURAL WEB AUDIO ENGINE
@@ -554,7 +643,30 @@
       this.walkCycle = 0;
       this.speedRatio = 0;
       this.workTimer = 0;
+      this.lastCollisionHits = [];
       this._stepDustCooldown = 0;
+    }
+
+    getBounds() {
+      const w = CONFIG.PLAYER.FOOT_WIDTH;
+      const h = CONFIG.PLAYER.FOOT_HEIGHT;
+      return {
+        x: this.x - w * 0.5,
+        y: this.y - h,
+        w,
+        h,
+      };
+    }
+
+    getSpriteBounds() {
+      const w = CONFIG.PLAYER.SPRITE_WIDTH;
+      const h = CONFIG.PLAYER.SPRITE_HEIGHT;
+      return {
+        x: this.x - w * 0.5,
+        y: this.y - h,
+        w,
+        h,
+      };
     }
 
     triggerWorkAction(targetX = null) {
@@ -564,7 +676,7 @@
       this.workTimer = 0.28;
     }
 
-    update(dt, input, particles, canMove = true) {
+    update(dt, input, particles, colliders = [], canMove = true) {
       this.animTime += dt;
       this.workTimer = Math.max(0, this.workTimer - dt);
       this._stepDustCooldown = Math.max(0, this._stepDustCooldown - dt);
@@ -596,17 +708,18 @@
       if (Math.abs(this.vx) < 2 && move.dx === 0) this.vx = 0;
       if (Math.abs(this.vy) < 2 && move.dy === 0) this.vy = 0;
 
-      // Apply movement & enforce single-screen foundry deck boundaries
-      this.x = MathUtils.clamp(
-        this.x + this.vx * dt,
-        CONFIG.PLAYER.MIN_X,
-        CONFIG.PLAYER.MAX_X
+      // Resolve AABB collisions against walls, platforms, tanks, machinery, and obstacles
+      const collisionResult = CollisionSystem.resolveMovement(
+        this,
+        this.vx * dt,
+        this.vy * dt,
+        colliders
       );
-      this.y = MathUtils.clamp(
-        this.y + this.vy * dt,
-        CONFIG.PLAYER.MIN_Y,
-        CONFIG.PLAYER.MAX_Y
-      );
+      this.lastCollisionHits = collisionResult.hits;
+
+      // Hard outer single-screen foundry bounds safety clamp
+      this.x = MathUtils.clamp(this.x, CONFIG.PLAYER.MIN_X, CONFIG.PLAYER.MAX_X);
+      this.y = MathUtils.clamp(this.y, CONFIG.PLAYER.MIN_Y, CONFIG.PLAYER.MAX_Y);
 
       const finalSpeed = Math.hypot(this.vx, this.vy);
       this.speedRatio = MathUtils.clamp(finalSpeed / CONFIG.PLAYER.MAX_SPEED, 0, 1);
@@ -671,6 +784,10 @@
       this.sound = sound;
       this.manometer = new ManometerModel();
       this.player = new WorkerPlayer();
+      this.colliders = CONFIG.FOUNDRY_COLLIDERS.map((c) =>
+        CollisionSystem.createBox(c.x, c.y, c.w, c.h, c.kind, c.label)
+      );
+      this.showColliders = false;
 
       this.bestScore = this._loadBestScore();
       this.state = 'TITLE'; // 'TITLE' | 'PLAYING' | 'PAUSED' | 'GAME_OVER'
@@ -805,7 +922,7 @@
         // Gentle idle oscillation on title screen
         this.pressure = 48 + Math.sin(this.time * 1.1) * 10;
         this.manometer.update(dt, this.pressure);
-        this.player.update(dt, input, null, false);
+        this.player.update(dt, input, null, this.colliders, false);
         this.bellowsPower = 0.25 + 0.15 * Math.sin(this.time * 2);
         if (Math.random() < dt * 4) {
           this.particles.spawnBubble(MathUtils.randRange(225, 375), 390, '#ffba52');
@@ -823,8 +940,8 @@
 
       const batch = this.currentBatch;
 
-      // 0. Update Playable Maintenance Worker (WASD / Arrow movement within foundry bounds)
-      this.player.update(dt, input, this.particles, true);
+      // 0. Update Playable Maintenance Worker (WASD / Arrow movement + AABB collisions)
+      this.player.update(dt, input, this.particles, this.colliders, true);
 
       // 1. Controls: Bellows & Vent
       const holdingBellows = input.isHoldingBellows(this.player);
@@ -1089,10 +1206,13 @@
       this._drawFurnaceAndCrucible(ctx);
       this._drawBourdonGauge(ctx, 605, 200, 62);
       this._drawUTubeManometer(ctx);
-      this._drawWorker(ctx);
+      this._drawFloorPropsAndWorker(ctx);
       this._drawWarningLights(ctx);
       this._drawInteractiveControls(ctx);
       this._drawParticles(ctx);
+      if (this.sim.showColliders) {
+        this._drawCollisionDebug(ctx);
+      }
       this._drawTopHUD(ctx, W);
       this._drawBottomLegend(ctx, W, H);
 
@@ -1341,10 +1461,13 @@
         ctx.strokeRect(tx - 2, bandY, tw + 4, 10);
       }
 
-      // Tank legs down to back plinth of floor deck
+      // Tank legs down to steel floor pad (y=458..490)
       ctx.fillStyle = '#252c36';
-      ctx.fillRect(tx + 12, ty + th - 10, 12, 22);
-      ctx.fillRect(tx + tw - 24, ty + th - 10, 12, 22);
+      ctx.fillRect(tx + 12, ty + th - 10, 12, 32);
+      ctx.fillRect(tx + tw - 24, ty + th - 10, 12, 32);
+      ctx.fillStyle = '#3b4454';
+      ctx.fillRect(tx + 6, 484, 24, 6);
+      ctx.fillRect(tx + tw - 30, 484, 24, 6);
 
       // Tank stencil & mini dial
       ctx.fillStyle = '#d8b467';
@@ -1501,9 +1624,15 @@
         ctx.stroke();
       }
 
-      // Back wall baseboard curb
+      // Back wall baseboard curb & raised Conveyor Plinth
       ctx.fillStyle = '#181d26';
       ctx.fillRect(18, 462, 736, 6);
+
+      ctx.fillStyle = '#222936';
+      ctx.fillRect(490, 464, 226, 16);
+      ctx.strokeStyle = '#11151c';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(490, 464, 226, 16);
 
       // Front steel edge beam & hazard trim (y=544..558)
       ctx.fillStyle = '#2b323f';
@@ -2191,6 +2320,145 @@
       ctx.fillText(this.sim.statusLabel, boardX + boardW - 42, boardY + 535);
     }
 
+    _drawFloorPropsAndWorker(ctx) {
+      const items = [
+        { bottomY: 506, draw: () => this._drawSlagBollard(ctx) },
+        { bottomY: 516, draw: () => this._drawReserveTankProp(ctx) },
+        { bottomY: 524, draw: () => this._drawSupplyCrateProp(ctx) },
+        { bottomY: this.sim.player.y, draw: () => this._drawWorker(ctx) },
+      ];
+      items.sort((a, b) => a.bottomY - b.bottomY);
+      for (const item of items) {
+        item.draw();
+      }
+    }
+
+    _drawSlagBollard(ctx) {
+      // Cast-iron slag catch collar & safety bollard (collider: x=424..450, y=484..506)
+      ctx.fillStyle = 'rgba(0,0,0,0.4)';
+      ctx.beginPath();
+      ctx.ellipse(437, 505, 14, 4.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#2d3440';
+      this._roundRect(ctx, 424, 486, 26, 20, 4);
+      ctx.fill();
+      ctx.strokeStyle = '#141820';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      // Yellow safety cap & glowing catch rim
+      ctx.fillStyle = '#d49a2a';
+      ctx.fillRect(426, 474, 22, 13);
+      ctx.strokeRect(426, 474, 22, 13);
+      ctx.fillStyle = '#ff7b29';
+      ctx.fillRect(429, 476, 16, 4);
+    }
+
+    _drawReserveTankProp(ctx) {
+      // Horizontal pressurized Reserve Coolant Tank on steel cradles (collider: x=668..716, y=492..516)
+      ctx.fillStyle = 'rgba(0,0,0,0.4)';
+      ctx.beginPath();
+      ctx.ellipse(692, 515, 25, 6, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Steel cradles
+      ctx.fillStyle = '#252c36';
+      ctx.fillRect(674, 504, 7, 12);
+      ctx.fillRect(703, 504, 7, 12);
+
+      // Horizontal cylinder body
+      const cylGrad = ctx.createLinearGradient(0, 480, 0, 508);
+      cylGrad.addColorStop(0, '#5a687d');
+      cylGrad.addColorStop(0.5, '#343d4d');
+      cylGrad.addColorStop(1, '#1a2029');
+      ctx.fillStyle = cylGrad;
+      this._roundRect(ctx, 668, 480, 48, 28, 12);
+      ctx.fill();
+      ctx.strokeStyle = '#10141a';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      // Brass pressure cap & hazard band
+      ctx.fillStyle = '#b58441';
+      ctx.fillRect(688, 474, 10, 7);
+      ctx.fillStyle = 'rgba(76, 201, 240, 0.7)';
+      ctx.fillRect(679, 482, 6, 24);
+    }
+
+    _drawSupplyCrateProp(ctx) {
+      // Heavy riveted foundry tool & valve crate (collider: x=566..614, y=502..524)
+      ctx.fillStyle = 'rgba(0,0,0,0.42)';
+      ctx.beginPath();
+      ctx.ellipse(590, 523, 25, 6, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Crate body
+      ctx.fillStyle = '#3c3124';
+      this._roundRect(ctx, 566, 488, 48, 36, 4);
+      ctx.fill();
+      ctx.strokeStyle = '#18120c';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      // Lid & brass corner brackets
+      ctx.fillStyle = '#534330';
+      ctx.fillRect(568, 489, 44, 9);
+      ctx.fillStyle = '#c5934c';
+      ctx.fillRect(566, 488, 7, 7);
+      ctx.fillRect(607, 488, 7, 7);
+      ctx.fillRect(566, 517, 7, 7);
+      ctx.fillRect(607, 517, 7, 7);
+
+      // Diagonal wood/steel brace
+      ctx.strokeStyle = '#251d15';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(572, 500);
+      ctx.lineTo(608, 520);
+      ctx.stroke();
+    }
+
+    _drawCollisionDebug(ctx) {
+      const palette = {
+        wall: '#ff4d6d',
+        platform: '#4cc9f0',
+        tank: '#ffd166',
+        machinery: '#ff9f1c',
+        obstacle: '#b8f28b',
+      };
+
+      ctx.save();
+      ctx.lineWidth = 1.5;
+      ctx.font = 'bold 9px Consolas, monospace';
+      ctx.textAlign = 'left';
+
+      for (const box of this.sim.colliders) {
+        const col = palette[box.kind] || '#ffffff';
+        ctx.strokeStyle = col;
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.06)';
+        ctx.fillRect(box.x, box.y, box.w, box.h);
+        ctx.strokeRect(box.x, box.y, box.w, box.h);
+        if (box.h >= 16 && box.w >= 32) {
+          ctx.fillStyle = col;
+          ctx.fillText(box.label, box.x + 3, box.y + 11);
+        }
+      }
+
+      // Draw Player Sprite Box & Foot Collision Box
+      const spriteBox = this.sim.player.getSpriteBounds();
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
+      ctx.setLineDash([3, 3]);
+      ctx.strokeRect(spriteBox.x, spriteBox.y, spriteBox.w, spriteBox.h);
+      ctx.setLineDash([]);
+
+      const footBox = this.sim.player.getBounds();
+      ctx.strokeStyle = this.sim.player.lastCollisionHits.length > 0 ? '#ff4d6d' : '#7ae582';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(footBox.x, footBox.y, footBox.w, footBox.h);
+      ctx.restore();
+    }
+
     _drawWorker(ctx) {
       const p = this.sim.player;
       const isWalking = p.state === 'walking';
@@ -2535,7 +2803,7 @@
       ctx.font = '12px Consolas, monospace';
       ctx.textAlign = 'center';
       ctx.fillText(
-        '[WASD / ARROWS] Move Worker   ·   [Q] Stoke Bellows   ·   [SPACE] Relief Vent   ·   [F / CLICK] Seal Leak   ·   [P] Pause   ·   [M] Mute',
+        '[WASD / ARROWS] Move   ·   [Q] Bellows   ·   [SPACE] Vent   ·   [F] Seal   ·   [C] Hitboxes   ·   [P] Pause   ·   [M] Mute',
         W / 2,
         H - 18
       );
@@ -2732,6 +3000,11 @@
         (clicked && MathUtils.pointInRect(px, py, CONFIG.CONTROLS.mute))
       ) {
         this.sound.toggleMute();
+        return;
+      }
+
+      if (this.input.consumeKeyPress('KeyC')) {
+        this.sim.showColliders = !this.sim.showColliders;
         return;
       }
 
