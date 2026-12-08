@@ -173,7 +173,10 @@
       sfxBar: { x: 486, y: 376, w: 308, h: 36 },
       sfxInc: { x: 804, y: 376, w: 46, h: 36 },
       testSound: { x: 495, y: 430, w: 290, h: 38 },
-      pauseMenuBtn: { x: 490, y: 436, w: 300, h: 36 },
+      pausePanel: { x: 400, y: 184, w: 480, h: 342 },
+      pauseResumeBtn: { x: 480, y: 274, w: 320, h: 48 },
+      pauseRestartBtn: { x: 480, y: 336, w: 320, h: 44 },
+      pauseMenuBtn: { x: 480, y: 394, w: 320, h: 44 },
     },
 
     // Pipe valve handwheel hitboxes on the foundry schematic
@@ -1763,6 +1766,8 @@
       this.menuPanel = 'MAIN'; // 'MAIN' | 'INSTRUCTIONS' | 'SOUND' | 'CREDITS'
       this.menuTransition = 1;
       this.menuFocusIndex = 0;
+      this.pauseTransition = 0;
+      this.pauseFocusIndex = 0;
       this.transitionAlpha = 0.65;
       this.time = 0;
 
@@ -2227,11 +2232,16 @@
     togglePause() {
       if (this.state === 'PLAYING') {
         this.state = 'PAUSED';
+        this.pauseFocusIndex = 0;
+        this.pauseTransition = 0;
         this.sound.setContinuous(0, 0, 0, 0);
+        this.sound.playMenuClick();
+        this.updateState(0);
       } else if (this.state === 'PAUSED') {
         this.state = 'PLAYING';
+        this.sound.playMenuClick();
+        this.updateState(0);
       }
-      this.updateState(0);
     }
 
     sealLeakAt(lx, ly, viaKey = false) {
@@ -2287,6 +2297,13 @@
     }
 
     update(dt, input) {
+      if (this.state === 'PAUSED') {
+        // Freeze all gameplay timers, animations, particles, conveyors, and pressure state
+        this.pauseTransition = Math.min(1, this.pauseTransition + dt * 6.5);
+        this.sound.setContinuous(0, 0, 0, 0);
+        return;
+      }
+
       this.time += dt;
       this.menuTransition = Math.min(1, this.menuTransition + dt * 4.8);
       this.transitionAlpha = Math.max(0, this.transitionAlpha - dt * 2.4);
@@ -2324,9 +2341,10 @@
       }
 
       if (this.state !== 'PLAYING') {
+        // Frozen simulation overlays (e.g. GAME_OVER, VICTORY) keep particles settled and audio silent
         this.particles.update(dt);
         this.sound.setContinuous(0, 0, 0, 0);
-        this.updateState(dt);
+        this.updateState(0);
         return;
       }
 
@@ -6383,11 +6401,22 @@
     }
 
     _drawPauseOverlay(ctx, W, H) {
-      ctx.fillStyle = 'rgba(9, 11, 16, 0.72)';
+      ctx.fillStyle = 'rgba(9, 11, 16, 0.74)';
       ctx.fillRect(0, 0, W, H);
 
-      ctx.fillStyle = '#151922';
-      this._roundRect(ctx, W / 2 - 220, H / 2 - 114, 440, 232, 12);
+      const { x: cx, y: cy, w: cw, h: ch } = CONFIG.MENU.pausePanel;
+      const rawT = MathUtils.clamp(this.sim.pauseTransition == null ? 1 : this.sim.pauseTransition, 0, 1);
+      const ease = 1 - Math.pow(1 - rawT, 3);
+
+      ctx.save();
+      ctx.globalAlpha = ease;
+      ctx.translate(0, (1 - ease) * 12);
+
+      const cardGrad = ctx.createLinearGradient(cx, cy, cx, cy + ch);
+      cardGrad.addColorStop(0, 'rgba(22, 27, 37, 0.97)');
+      cardGrad.addColorStop(1, 'rgba(13, 17, 24, 0.98)');
+      ctx.fillStyle = cardGrad;
+      this._roundRect(ctx, cx, cy, cw, ch, 14);
       ctx.fill();
       ctx.strokeStyle = '#c5944c';
       ctx.lineWidth = 2.5;
@@ -6396,19 +6425,34 @@
       ctx.textAlign = 'center';
       ctx.fillStyle = '#ffd166';
       ctx.font = 'bold 28px Consolas, monospace';
-      ctx.fillText('RIG PAUSED', W / 2, H / 2 - 58);
+      ctx.fillText('RIG PAUSED', W / 2, cy + 48);
 
-      ctx.fillStyle = '#cdd6e0';
-      ctx.font = '14px Consolas, monospace';
-      ctx.fillText('Press [P] or Click Backdrop to Resume', W / 2, H / 2 - 18);
       ctx.fillStyle = '#8ecae6';
-      ctx.fillText('Press [R] to Restart Current Level', W / 2, H / 2 + 12);
-      ctx.fillStyle = '#9aa5b4';
-      ctx.fillText('Press [N] to Start New Run (Lvl 1)', W / 2, H / 2 + 40);
+      ctx.font = 'bold 12px Consolas, monospace';
+      ctx.fillText(
+        `LVL ${String(this.sim.batchesCompleted + 1).padStart(2, '0')} · ASSAY ${Math.floor(this.sim.smeltProgress)}% · SCORE ${Math.floor(this.sim.score)}`,
+        W / 2,
+        cy + 74
+      );
 
-      this._drawMenuButton(ctx, 'pauseMenuBtn', CONFIG.MENU.pauseMenuBtn, 'RETURN TO MAIN MENU [B]', {
-        accent: '#ffd166',
+      const focus = this.sim.pauseFocusIndex || 0;
+      this._drawMenuButton(ctx, 'pauseResumeBtn', CONFIG.MENU.pauseResumeBtn, '▶  RESUME GAME [P]', {
+        primary: true,
+        focused: focus === 0,
       });
+      this._drawMenuButton(ctx, 'pauseRestartBtn', CONFIG.MENU.pauseRestartBtn, '↺  RESTART LEVEL [R]', {
+        accent: '#4cc9f0',
+        focused: focus === 1,
+      });
+      this._drawMenuButton(ctx, 'pauseMenuBtn', CONFIG.MENU.pauseMenuBtn, '⌂  MAIN MENU [B]', {
+        accent: '#ffd166',
+        focused: focus === 2,
+      });
+
+      ctx.fillStyle = '#8e9bae';
+      ctx.font = '11px Consolas, monospace';
+      ctx.fillText('[↑/↓] Select   ·   [ENTER/SPACE] Confirm   ·   [P/ESC] Resume', W / 2, cy + 292);
+      ctx.restore();
     }
 
     _drawBlowoutWarningOverlay(ctx, W, H) {
@@ -7034,17 +7078,46 @@
       }
 
       if (this.sim.state === 'PAUSED') {
+        const M = CONFIG.MENU;
+        if (this.input.consumeKeyPress('ArrowDown') || this.input.consumeKeyPress('KeyS')) {
+          this.sim.pauseFocusIndex = ((this.sim.pauseFocusIndex || 0) + 1) % 3;
+          this.sound.playMenuClick();
+          return;
+        }
+        if (this.input.consumeKeyPress('ArrowUp') || this.input.consumeKeyPress('KeyW')) {
+          this.sim.pauseFocusIndex = ((this.sim.pauseFocusIndex || 0) + 2) % 3;
+          this.sound.playMenuClick();
+          return;
+        }
         if (this.input.consumeKeyPress('KeyR')) {
           this.sim.restartLevel();
-        } else if (this.input.consumeKeyPress('KeyN')) {
+          return;
+        }
+        if (this.input.consumeKeyPress('KeyN')) {
           this.sim.startGame();
-        } else if (
-          this.input.consumeKeyPress('KeyB') ||
-          (clicked && MathUtils.pointInRect(px, py, CONFIG.MENU.pauseMenuBtn))
-        ) {
+          return;
+        }
+        if (this.input.consumeKeyPress('KeyB')) {
           this.sim.returnToMenu();
-        } else if (clicked) {
-          this.sim.togglePause();
+          return;
+        }
+        if (this.input.consumeKeyPress('Space') || this.input.consumeKeyPress('Enter')) {
+          const idx = this.sim.pauseFocusIndex || 0;
+          if (idx === 0) this.sim.togglePause();
+          else if (idx === 1) this.sim.restartLevel();
+          else this.sim.returnToMenu();
+          return;
+        }
+        if (clicked) {
+          if (MathUtils.pointInRect(px, py, M.pauseResumeBtn)) {
+            this.sim.togglePause();
+          } else if (MathUtils.pointInRect(px, py, M.pauseRestartBtn)) {
+            this.sim.restartLevel();
+          } else if (MathUtils.pointInRect(px, py, M.pauseMenuBtn)) {
+            this.sim.returnToMenu();
+          } else if (!MathUtils.pointInRect(px, py, M.pausePanel)) {
+            this.sim.togglePause();
+          }
         }
         return;
       }
