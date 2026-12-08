@@ -550,6 +550,10 @@
         }
         t.y += t.vy * dt;
       }
+
+      if (this.particles.length > 220) {
+        this.particles.splice(0, this.particles.length - 220);
+      }
     }
   }
 
@@ -1580,6 +1584,8 @@
       this.inZone = false;
       this.inCore = false;
       this.puzzleReady = false;
+      this._wasPuzzleReady = false;
+      this.balancePulseTimer = 0;
 
       this.impulsePressure = 0;
       this.impulseTimer = 0;
@@ -1643,6 +1649,8 @@
       this.ventOpen = 0;
       this.shake = 0;
       this._activeTrimDir = 0;
+      this._wasPuzzleReady = false;
+      this.balancePulseTimer = 0;
       this.impulsePressure = 0;
       this.impulseTimer = 0;
       this.fallingReagent = null;
@@ -2259,6 +2267,17 @@
         allTanksSafe &&
         activeLeaks === 0;
 
+      if (this.puzzleReady && !this._wasPuzzleReady) {
+        this.balancePulseTimer = 0.95;
+        this.particles.spawnSpark(974, 310, '#7ae582', 12);
+        this.particles.spawnSpark(300, 344, '#ffd166', 10);
+        this.particles.spawnText(904, 152, 'BALANCED LOCK!', '#7ae582');
+      } else if (this.puzzleReady && Math.random() < dt * 8) {
+        this.particles.spawnSpark(974 + MathUtils.randRange(-14, 14), 310 + MathUtils.randRange(-24, 24), '#ffd166', 1);
+      }
+      this._wasPuzzleReady = this.puzzleReady;
+      this.balancePulseTimer = Math.max(0, this.balancePulseTimer - dt);
+
       // Gradual Level 1 tutorial progression
       if (isStarter) {
         if (this.tutorialStep === 1 && this.tutorialMoveDist >= 45) {
@@ -2757,33 +2776,65 @@
           ctx.fill();
         }
         if (valves.v1 && Math.abs(edgeFlows.v1) > 0.2) {
+          const glowCol = edgeFlows.v1 > 0 ? 'rgba(122, 229, 130, 0.35)' : 'rgba(76, 201, 240, 0.35)';
+          ctx.strokeStyle = glowCol;
+          ctx.lineWidth = 6;
+          ctx.beginPath();
+          ctx.moveTo(126, 312);
+          ctx.lineTo(186, 312);
+          ctx.stroke();
           ctx.fillStyle = edgeFlows.v1 > 0 ? '#7ae582' : '#4cc9f0';
           ctx.beginPath();
-          ctx.arc(MathUtils.lerp(128, 184, flowBead(edgeFlows.v1)), 312, 3.5, 0, Math.PI * 2);
+          ctx.arc(MathUtils.lerp(128, 184, flowBead(edgeFlows.v1)), 312, 3.8, 0, Math.PI * 2);
           ctx.fill();
         }
         if (valves.v2 && Math.abs(edgeFlows.v2) > 0.2) {
+          ctx.strokeStyle = edgeFlows.v2 > 0 ? 'rgba(122, 229, 130, 0.4)' : 'rgba(76, 201, 240, 0.4)';
+          ctx.lineWidth = 5;
+          ctx.beginPath();
+          ctx.moveTo(680, 356);
+          ctx.lineTo(694, 356);
+          ctx.stroke();
           ctx.fillStyle = edgeFlows.v2 > 0 ? '#7ae582' : '#4cc9f0';
           ctx.beginPath();
-          ctx.arc(MathUtils.lerp(680, 694, flowBead(edgeFlows.v2)), 356, 3.5, 0, Math.PI * 2);
+          ctx.arc(MathUtils.lerp(680, 694, flowBead(edgeFlows.v2)), 356, 3.8, 0, Math.PI * 2);
           ctx.fill();
         }
         if (valves.v3 && Math.abs(edgeFlows.v3) > 0.2) {
+          ctx.strokeStyle = edgeFlows.v3 > 0 ? 'rgba(122, 229, 130, 0.35)' : 'rgba(76, 201, 240, 0.35)';
+          ctx.lineWidth = 5;
+          ctx.beginPath();
+          ctx.moveTo(692, 414);
+          ctx.lineTo(692, 476);
+          ctx.stroke();
           ctx.fillStyle = edgeFlows.v3 > 0 ? '#7ae582' : '#4cc9f0';
           ctx.beginPath();
-          ctx.arc(692, MathUtils.lerp(416, 474, flowBead(edgeFlows.v3)), 3.5, 0, Math.PI * 2);
+          ctx.arc(692, MathUtils.lerp(416, 474, flowBead(edgeFlows.v3)), 3.8, 0, Math.PI * 2);
           ctx.fill();
         }
         if (valves.v4 && Math.abs(edgeFlows.v4) > 0.2) {
+          ctx.strokeStyle = edgeFlows.v4 > 0 ? 'rgba(255, 209, 102, 0.32)' : 'rgba(76, 201, 240, 0.32)';
+          ctx.lineWidth = 5;
+          ctx.beginPath();
+          ctx.moveTo(535, 410);
+          ctx.lineTo(535, 492);
+          ctx.lineTo(668, 492);
+          ctx.stroke();
           ctx.fillStyle = edgeFlows.v4 > 0 ? '#ffd166' : '#4cc9f0';
           ctx.beginPath();
-          ctx.arc(MathUtils.lerp(535, 668, 1 - flowBead(edgeFlows.v4)), 492, 3.5, 0, Math.PI * 2);
+          ctx.arc(MathUtils.lerp(535, 668, 1 - flowBead(edgeFlows.v4)), 492, 3.8, 0, Math.PI * 2);
           ctx.fill();
         }
-        // HG -> Manometer link flow dot
+        // HG -> Manometer link glowing vein & pulse dot
+        ctx.strokeStyle = this.sim.puzzleReady ? 'rgba(122, 229, 130, 0.42)' : 'rgba(255, 190, 60, 0.34)';
+        ctx.lineWidth = 6;
+        ctx.beginPath();
+        ctx.moveTo(730, 362);
+        ctx.lineTo(760, 362);
+        ctx.stroke();
         ctx.fillStyle = trimActive ? '#ffd166' : '#ff9f1c';
         ctx.beginPath();
-        ctx.arc(MathUtils.lerp(730, 760, tFlow), 362, 3, 0, Math.PI * 2);
+        ctx.arc(MathUtils.lerp(730, 760, tFlow), 362, 3.4, 0, Math.PI * 2);
         ctx.fill();
       }
 
@@ -3075,6 +3126,14 @@
           ctx.strokeStyle = '#1b2028';
           ctx.lineWidth = 1.5;
           ctx.stroke();
+
+          if (flash > 0) {
+            ctx.strokeStyle = `rgba(76, 201, 240, ${flash * 0.85})`;
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.arc(rx, y + h * 0.5, h * 0.55 + (1 - flash) * 4, 0, Math.PI * 2);
+            ctx.stroke();
+          }
 
           ctx.strokeStyle = accent;
           ctx.lineWidth = 1.4;
@@ -3388,10 +3447,16 @@
           ctx.fillRect(ch.x, ch.y, crustWidth, ch.h);
           ctx.fillRect(ch.x + ch.w - crustWidth, ch.y, crustWidth, ch.h);
 
-          // Glowing liquid shimmer along remaining hot core
+          // Glowing liquid shimmer & thermal crackle specks along remaining hot core
           const shimmerX = ch.x + ((this.sim.time * 28 * heatT) % ch.w);
           ctx.fillStyle = `rgba(255, 240, 175, ${0.15 + heatT * 0.55})`;
           ctx.fillRect(shimmerX - 8, ch.y + 5, 16, ch.h - 10);
+          if (heatT < 0.72) {
+            ctx.fillStyle = `rgba(255, 190, 90, ${0.4 + 0.35 * Math.sin(this.sim.time * 14 + ch.id)})`;
+            for (let ex = ch.x + 12; ex < ch.x + ch.w - 10; ex += 18) {
+              ctx.fillRect(ex, ch.y + 4 + ((ex + ch.id * 3) % 6), 2, 2);
+            }
+          }
           ctx.restore();
 
           // Timed warning rim & countdown pill above cooling channel
@@ -3435,7 +3500,7 @@
         const pulse = 0.45 + 0.55 * Math.max(0, Math.sin(phase));
         const color = isCritical ? '255, 56, 86' : isWarning ? '255, 175, 24' : '122, 229, 130';
 
-        // Volumetric warning glow cone
+        // Volumetric warning glow cone + rotating beacon sweep beam when active
         const cone = ctx.createRadialGradient(b.x, b.y, 2, b.x, b.y, isCritical ? 72 : isWarning ? 50 : 30);
         cone.addColorStop(0, `rgba(${color}, ${0.72 * pulse})`);
         cone.addColorStop(1, `rgba(${color}, 0)`);
@@ -3443,6 +3508,18 @@
         ctx.beginPath();
         ctx.arc(b.x, b.y, alertMode ? 64 : 30, 0, Math.PI * 2);
         ctx.fill();
+
+        if (alertMode) {
+          const sweepAngle = (this.sim.time * (isCritical ? 5.2 : 2.8) + i * 2.1) % (Math.PI * 2);
+          const sweepLen = isCritical ? 46 : 32;
+          ctx.fillStyle = `rgba(${color}, ${0.22 * pulse})`;
+          ctx.beginPath();
+          ctx.moveTo(b.x, b.y);
+          ctx.lineTo(b.x + Math.cos(sweepAngle - 0.25) * sweepLen, b.y + Math.sin(sweepAngle - 0.25) * sweepLen);
+          ctx.lineTo(b.x + Math.cos(sweepAngle + 0.25) * sweepLen, b.y + Math.sin(sweepAngle + 0.25) * sweepLen);
+          ctx.closePath();
+          ctx.fill();
+        }
 
         // Beacon housing & glass dome
         ctx.fillStyle = '#2b323e';
@@ -3472,6 +3549,24 @@
       ctx.strokeStyle = '#24180c';
       ctx.lineWidth = 2;
       ctx.strokeRect(390, pipeY - 12, 465, 24);
+
+      // Animated pressure pulse packets traveling along main manifold conduit
+      const pRatio = MathUtils.clamp(this.sim.pressure / CONFIG.PRESSURE_MAX, 0.15, 1);
+      const pulseCol = this.sim.puzzleReady
+        ? '122, 229, 130'
+        : this.sim.pressure >= CONFIG.REDLINE_KPA
+          ? '255, 77, 109'
+          : '255, 185, 65';
+      const pulseAlpha = 0.18 + 0.26 * pRatio;
+      ctx.fillStyle = `rgba(${pulseCol}, ${pulseAlpha * 0.45})`;
+      ctx.fillRect(394, pipeY - 4, 456, 8);
+      const waveSpan = 110;
+      const waveShift = (this.sim.time * (55 + pRatio * 95)) % waveSpan;
+      ctx.fillStyle = `rgba(${pulseCol}, ${pulseAlpha})`;
+      for (let px = 398 + waveShift; px < 845; px += waveSpan) {
+        this._roundRect(ctx, px - 14, pipeY - 3, 28, 6, 3);
+        ctx.fill();
+      }
 
       // Vertical riser to Bourdon gauge
       ctx.fillStyle = '#a87842';
@@ -3679,8 +3774,17 @@
         ctx.strokeRect(rx, 260, 8, 176);
       }
 
-      // Flame intensity
+      // Flame intensity & warm hearth bloom
       const flamePower = MathUtils.clamp(0.35 + this.sim.bellowsPower * 0.75 - this.sim.ventOpen * 0.2, 0.15, 1.15);
+      const hearthPulse = 0.26 + 0.12 * Math.sin(this.sim.time * 11) + this.sim.bellowsPower * 0.28;
+      const hearthGlow = ctx.createRadialGradient(cx, 458, 12, cx, 458, 135);
+      hearthGlow.addColorStop(0, `rgba(255, 155, 45, ${hearthPulse})`);
+      hearthGlow.addColorStop(1, 'rgba(255, 110, 20, 0)');
+      ctx.fillStyle = hearthGlow;
+      ctx.beginPath();
+      ctx.arc(cx, 458, 135, 0, Math.PI * 2);
+      ctx.fill();
+
       for (let i = -2; i <= 2; i++) {
         const fx = cx + i * 32;
         const flicker = Math.sin(this.sim.time * 18 + i * 2.1) * 5;
@@ -3735,7 +3839,7 @@
       ctx.fillStyle = '#120d0c';
       ctx.fillRect(206, 300, 188, 112);
 
-      // Molten alloy surface wave
+      // Molten alloy surface wave (dual harmonic) & luminous meniscus highlight
       const surfaceY = 344;
       const moltenGrad = ctx.createLinearGradient(0, surfaceY - 10, 0, 414);
       moltenGrad.addColorStop(0, batch.moltenCore);
@@ -3748,12 +3852,28 @@
       ctx.lineTo(204, surfaceY);
       const agitate = 2.5 + this.sim.bellowsPower * 4 + (this.sim.pressure > 85 ? 4 : 0);
       for (let x = 206; x <= 396; x += 10) {
-        const wy = surfaceY + Math.sin(x * 0.06 + this.sim.time * 5.2) * agitate;
+        const wy =
+          surfaceY +
+          Math.sin(x * 0.06 + this.sim.time * 5.2) * agitate +
+          Math.sin(x * 0.13 - this.sim.time * 7.6) * (agitate * 0.38);
         ctx.lineTo(x, wy);
       }
       ctx.lineTo(396, 416);
       ctx.closePath();
       ctx.fill();
+
+      ctx.strokeStyle = 'rgba(255, 245, 195, 0.72)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      for (let x = 206; x <= 394; x += 10) {
+        const wy =
+          surfaceY +
+          Math.sin(x * 0.06 + this.sim.time * 5.2) * agitate +
+          Math.sin(x * 0.13 - this.sim.time * 7.6) * (agitate * 0.38);
+        if (x === 206) ctx.moveTo(x, wy);
+        else ctx.lineTo(x, wy);
+      }
+      ctx.stroke();
 
       // Glass window highlight
       ctx.fillStyle = 'rgba(255, 255, 255, 0.06)';
@@ -3974,6 +4094,25 @@
       ctx.strokeStyle = this.sim.inZone ? '#7ae582' : '#4a8c57';
       ctx.lineWidth = 2;
       ctx.stroke();
+
+      // Successful balance lock expanding pulse halo
+      if (this.sim.balancePulseTimer > 0 || this.sim.puzzleReady) {
+        const pulseAmt = this.sim.balancePulseTimer > 0
+          ? this.sim.balancePulseTimer
+          : 0.35 + 0.25 * Math.sin(this.sim.time * 7);
+        const expand = this.sim.balancePulseTimer > 0 ? (1 - this.sim.balancePulseTimer) * 8 : 2;
+        ctx.strokeStyle = `rgba(122, 229, 130, ${MathUtils.clamp(pulseAmt, 0.15, 0.85)})`;
+        ctx.lineWidth = 2;
+        this._roundRect(
+          ctx,
+          rightX - 38 - expand,
+          bandTopY - expand * 0.5,
+          76 + expand * 2,
+          Math.max(8, bandBotY - bandTopY) + expand,
+          8
+        );
+        ctx.stroke();
+      }
 
       // Golden Core band inside Target Zone
       ctx.fillStyle = this.sim.inCore
@@ -4566,9 +4705,14 @@
       ctx.lineWidth = hover ? 2 : 1.5;
       ctx.stroke();
 
-      // Cooling internal crack lines & dim ember veins
-      ctx.strokeStyle = ch.crustTimer < 3 ? '#6b5349' : '#c44d1d';
-      ctx.lineWidth = 1.4;
+      // Cooling internal crack lines & reheating ember shimmer before fracturing
+      const crackPulse = ch.crustTimer < 3
+        ? 0.45 + 0.55 * Math.sin(this.sim.time * 14 + ch.id)
+        : 0.7;
+      ctx.strokeStyle = ch.crustTimer < 3
+        ? `rgba(255, 130, 46, ${crackPulse})`
+        : '#c44d1d';
+      ctx.lineWidth = ch.crustTimer < 3 ? 1.8 : 1.4;
       ctx.beginPath();
       ctx.moveTo(ch.x + 8, ch.y + 3);
       ctx.lineTo(ch.x + ch.w * 0.38, ch.y + ch.h * 0.55);
@@ -4621,11 +4765,19 @@
       ctx.closePath();
       ctx.fill();
 
+      const wheelAngle = cart.x * 0.24;
       for (const wx of [cart.x + 6, cart.x + cart.w - 6]) {
+        const wy = cart.y + cart.h - 2;
         ctx.fillStyle = '#6c7789';
         ctx.beginPath();
-        ctx.arc(wx, cart.y + cart.h - 2, 3, 0, Math.PI * 2);
+        ctx.arc(wx, wy, 3.2, 0, Math.PI * 2);
         ctx.fill();
+        ctx.strokeStyle = '#181c24';
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(wx - Math.cos(wheelAngle) * 2.6, wy - Math.sin(wheelAngle) * 2.6);
+        ctx.lineTo(wx + Math.cos(wheelAngle) * 2.6, wy + Math.sin(wheelAngle) * 2.6);
+        ctx.stroke();
       }
     }
 
@@ -4837,12 +4989,14 @@
       ctx.ellipse(0, 0, 17 * depthScale, 5.5 * depthScale, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      // Apply facing flip & 2.5D depth scale
+      // Apply facing flip, stride lean & 2.5D depth scale
       ctx.scale(p.facing * depthScale, depthScale);
+      const strideLean = isWalking ? 0.055 * p.speedRatio : 0;
 
       // Headlamp subtle cone in facing direction
+      const lampPulse = 0.2 + 0.04 * Math.sin(p.animTime * 9);
       const beam = ctx.createRadialGradient(10, -48 - walkBob + idleBreath, 2, 46, -42, 48);
-      beam.addColorStop(0, 'rgba(255, 240, 180, 0.22)');
+      beam.addColorStop(0, `rgba(255, 240, 180, ${lampPulse})`);
       beam.addColorStop(1, 'rgba(255, 240, 180, 0)');
       ctx.fillStyle = beam;
       ctx.beginPath();
@@ -4853,6 +5007,9 @@
       ctx.fill();
 
       const bodyY = -walkBob + idleBreath * 0.6;
+      if (strideLean !== 0) {
+        ctx.rotate(strideLean);
+      }
 
       // Back Leg & Steel-Toed Boot
       const backLegX = -stride * 8;
