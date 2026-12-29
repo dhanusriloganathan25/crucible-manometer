@@ -305,6 +305,10 @@
   ];
 
   const MANO_RECT = { px: 964, py: 122, pw: 236, ph: 400, tubeTop: 174, tubeBot: 470, leftX: 1032, rightX: 1112, tubeW: 34 };
+  const AUX_RECT = { px: 320, py: 158, pw: 76, ph: 216, cx: 358 };
+  sim.nearbyManometer = null; // null | "aux" | "master"
+  sim.auxCooldown = 0;
+  sim.masterCooldown = 0;
   const slagBubbles = [];
   for (let i = 0; i < 18; i++) {
     slagBubbles.push({
@@ -624,6 +628,13 @@
     if (e.code === "Space" && !e.repeat) {
       attemptPour();
     }
+    if ((e.code === "KeyE" || e.code === "Enter") && !e.repeat) {
+      if (sim.nearbyManometer) {
+        activateManometer(sim.nearbyManometer);
+      } else {
+        addPopup(player.x, player.y - 102, "MOVE NEAR A MANOMETER", "#c9bfa9");
+      }
+    }
   });
 
   window.addEventListener("keyup", (e) => {
@@ -651,10 +662,61 @@
     sim.sloshVel += delta * 0.14;
   }
 
+  function activateManometer(which) {
+    if (mode !== "playing") return;
+    if (which === "aux") {
+      if (sim.auxCooldown > 0) {
+        addPopup(AUX_RECT.cx, AUX_RECT.py - 10, `COOLING ${sim.auxCooldown.toFixed(1)}s`, "#b9ad97");
+        return;
+      }
+      sim.auxCooldown = 3.5;
+      sim.pressure += (sim.targetCenter - sim.pressure) * 0.45;
+      sim.pressureVel *= 0.25;
+      sim.score += 85;
+      player.actionType = "pour";
+      player.actionTimer = 0.36;
+      spawnSteam(AUX_RECT.cx, AUX_RECT.py + 12, 0, -1, 8, false);
+      spawnSpark(AUX_RECT.cx, AUX_RECT.py + 90, 10, 150, "#ffcf54");
+      audio.tone(420, 0.16, "triangle", 0.08, 660);
+      addPopup(AUX_RECT.cx, AUX_RECT.py - 14, "EQUALIZED! +85", "#ffe066");
+    } else if (which === "master") {
+      if (sim.masterCooldown > 0) {
+        addPopup(MANO_RECT.px + MANO_RECT.pw / 2, MANO_RECT.py - 10, `COOLING ${sim.masterCooldown.toFixed(1)}s`, "#b9ad97");
+        return;
+      }
+      sim.masterCooldown = 4.0;
+      sim.pressure += (sim.targetCenter - sim.pressure) * 0.65;
+      sim.pressureVel *= 0.15;
+      sim.sloshVel *= 0.2;
+      sim.integrity = Math.min(100, sim.integrity + 6);
+      sim.score += 120;
+      sim.goodFlash = 0.25;
+      player.actionType = "pour";
+      player.actionTimer = 0.4;
+      spawnSpark(MANO_RECT.px + MANO_RECT.pw / 2, MANO_RECT.py + 140, 14, 170, "#ffe066");
+      audio.tone(520, 0.18, "sine", 0.09, 780);
+      addPopup(MANO_RECT.px + MANO_RECT.pw / 2, MANO_RECT.py - 14, "CALIBRATED! +120", "#ffe066");
+    }
+  }
+
+  function hitTestAuxManometer(lx, ly) {
+    return lx >= AUX_RECT.px && lx <= AUX_RECT.px + AUX_RECT.pw && ly >= AUX_RECT.py && ly <= AUX_RECT.py + AUX_RECT.ph;
+  }
+
+  function hitTestMasterFrame(lx, ly) {
+    return lx >= MANO_RECT.px && lx <= MANO_RECT.px + MANO_RECT.pw && ly >= MANO_RECT.py && ly <= MANO_RECT.py + MANO_RECT.ph;
+  }
+
   canvas.addEventListener("pointerdown", (e) => {
     if (mode !== "playing") return;
     audio.init();
     const { x, y } = screenToLogical(e.clientX, e.clientY);
+
+    // Click AUX ΔP manometer to equalize
+    if (hitTestAuxManometer(x, y)) {
+      activateManometer("aux");
+      return;
+    }
 
     // Check direct drag on either U-tube liquid column first
     const colHit = hitTestManometerColumn(x, y);
@@ -665,6 +727,12 @@
       sim.dragColumn = colHit;
       applyManometerDrag(y);
       audio.playClank();
+      return;
+    }
+
+    // Click master manometer housing to calibrate
+    if (hitTestMasterFrame(x, y)) {
+      activateManometer("master");
       return;
     }
 
@@ -758,6 +826,17 @@
 
     // Update foundry operator character movement, animations, and boundaries
     updatePlayer(dt);
+
+    // Update nearby manometer detection & activation cooldowns
+    sim.auxCooldown = Math.max(0, sim.auxCooldown - dt);
+    sim.masterCooldown = Math.max(0, sim.masterCooldown - dt);
+    if (Math.abs(player.x - AUX_RECT.cx) <= 95) {
+      sim.nearbyManometer = "aux";
+    } else if (Math.abs(player.x - (MANO_RECT.px + MANO_RECT.pw / 2)) <= 145) {
+      sim.nearbyManometer = "master";
+    } else {
+      sim.nearbyManometer = null;
+    }
 
     // Ambient embers always drift
     for (const em of embers) {
@@ -1061,6 +1140,7 @@
     drawDiegeticControls();
     drawParticles();
     drawTopHUD();
+    drawInteractionPrompts();
     drawBannerAndPopups();
     drawVignetteAndFlashes();
 
@@ -2583,6 +2663,77 @@
     ctx.fillStyle = color;
     ctx.font = "800 22px ui-monospace, Consolas, monospace";
     ctx.fillText(value, x + 12, y + 46);
+  }
+
+  function drawInteractionPrompts() {
+    // Bottom single-line control & interaction instruction bar
+    ctx.fillStyle = "rgba(10, 12, 16, 0.78)";
+    roundRect(ctx, 130, 674, 1020, 30, 6);
+    ctx.fill();
+    ctx.strokeStyle = "rgba(197, 155, 67, 0.35)";
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    ctx.fillStyle = "#d9cfb8";
+    ctx.font = "700 11px ui-monospace, Consolas, monospace";
+    ctx.textAlign = "center";
+    ctx.fillText(
+      "A/D MOVE   •   W/S STOKE & VENT   •   E / CLICK ACTIVATE MANOMETER   •   DRAG SLAG COLUMNS   •   SPACE POUR   •   SHIFT DAMPER",
+      W / 2,
+      693
+    );
+
+    if (mode !== "playing") return;
+
+    // Highlight and show prompt above nearby interactable manometer
+    const showPrompt = (x, y, text, ready, color) => {
+      const pulse = ready ? 0.8 + Math.sin(sim.time * 7) * 0.2 : 0.7;
+      ctx.save();
+      ctx.globalAlpha = pulse;
+      ctx.fillStyle = "rgba(12, 14, 18, 0.92)";
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.8;
+      roundRect(ctx, x - 86, y - 24, 172, 24, 5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = color;
+      ctx.font = "800 10px ui-monospace, Consolas, monospace";
+      ctx.textAlign = "center";
+      ctx.fillText(text, x, y - 8);
+      ctx.restore();
+    };
+
+    if (sim.nearbyManometer === "aux") {
+      const ready = sim.auxCooldown <= 0;
+      ctx.save();
+      ctx.strokeStyle = ready ? "#ffe066" : "rgba(197, 155, 67, 0.45)";
+      ctx.lineWidth = 3;
+      roundRect(ctx, AUX_RECT.px - 2, AUX_RECT.py - 2, AUX_RECT.pw + 4, AUX_RECT.ph + 4, 10);
+      ctx.stroke();
+      ctx.restore();
+      showPrompt(
+        AUX_RECT.cx,
+        AUX_RECT.py - 6,
+        ready ? "[E] / CLICK • EQUALIZE" : `EQUALIZE IN ${sim.auxCooldown.toFixed(1)}s`,
+        ready,
+        ready ? "#ffe066" : "#a89d89"
+      );
+    } else if (sim.nearbyManometer === "master") {
+      const ready = sim.masterCooldown <= 0;
+      ctx.save();
+      ctx.strokeStyle = ready ? "#ffe066" : "rgba(197, 155, 67, 0.45)";
+      ctx.lineWidth = 3;
+      roundRect(ctx, MANO_RECT.px - 2, MANO_RECT.py - 2, MANO_RECT.pw + 4, MANO_RECT.ph + 4, 14);
+      ctx.stroke();
+      ctx.restore();
+      showPrompt(
+        MANO_RECT.px + MANO_RECT.pw / 2,
+        MANO_RECT.py - 6,
+        ready ? "[E] / CLICK • CALIBRATE" : `CALIBRATE IN ${sim.masterCooldown.toFixed(1)}s`,
+        ready,
+        ready ? "#ffe066" : "#a89d89"
+      );
+    }
   }
 
   function drawBannerAndPopups() {
