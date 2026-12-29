@@ -328,6 +328,10 @@
   sim.nearbyManometer = null; // null | "aux" | "master"
   sim.auxCooldown = 0;
   sim.masterCooldown = 0;
+  sim.activations = 0;
+  sim.objTargetPours = 3;
+  sim.objTargetActs = 2;
+  sim.objTier = 1;
   const slagBubbles = [];
   for (let i = 0; i < 18; i++) {
     slagBubbles.push({
@@ -384,6 +388,10 @@
     sim.bannerColor = "#e5be67";
     sim.bannerTimer = 2.4;
     sim.cracks = [];
+    sim.activations = 0;
+    sim.objTargetPours = 3;
+    sim.objTargetActs = 2;
+    sim.objTier = 1;
     sparks.length = 0;
     steams.length = 0;
     popups.length = 0;
@@ -696,6 +704,7 @@
         return;
       }
       sim.auxCooldown = 3.5;
+      sim.activations += 1;
       sim.pressure += (sim.targetCenter - sim.pressure) * 0.45;
       sim.pressureVel *= 0.25;
       sim.score += 85;
@@ -711,6 +720,7 @@
         return;
       }
       sim.masterCooldown = 4.0;
+      sim.activations += 1;
       sim.pressure += (sim.targetCenter - sim.pressure) * 0.65;
       sim.pressureVel *= 0.15;
       sim.sloshVel *= 0.2;
@@ -1120,6 +1130,18 @@
     } else if (sim.inBand) {
       // Tiny stabilization regen while locked
       sim.integrity = Math.min(100, sim.integrity + 1.8 * dt);
+    }
+
+    // Check shift objective completion (pours + manometer activations)
+    if (sim.pours >= sim.objTargetPours && sim.activations >= sim.objTargetActs) {
+      const objBonus = 300 * sim.objTier;
+      sim.score += objBonus;
+      sim.objTier += 1;
+      sim.objTargetPours += 3;
+      sim.objTargetActs += 2;
+      sim.goodFlash = 0.4;
+      audio.tone(587, 0.14, "triangle", 0.09, 880);
+      showBanner(`OBJECTIVE COMPLETE! +${objBonus} — TIER ${sim.objTier}`, "#ffe066", 2.4);
     }
 
     // Continuous molten sparks from hearth
@@ -2770,48 +2792,164 @@
   }
 
   function drawTopHUD() {
-    // Score plate (top-left)
-    drawHUDPlate(24, 14, 185, 58, "YIELD SCORE", Math.floor(sim.score).toLocaleString(), "#ffe08a");
-    drawHUDPlate(220, 14, 118, 58, "COMBO", `x${sim.combo}`, sim.combo >= 3 ? "#ffe066" : "#e9e0cc");
-    drawHUDPlate(349, 14, 112, 58, "HEAT", `${sim.heat}`, "#ff9d42");
+    // 1. Yield Score
+    drawHUDPlate(20, 14, 148, 58, "YIELD SCORE", Math.floor(sim.score).toLocaleString(), "#ffe08a");
 
-    // Crucible Integrity bar (top-center)
-    const ix = 480;
+    // 2. Live Pressure readout + safe/unstable/danger indicator dot
+    const pState = sim.pressureState || "SAFE";
+    const pColor = pState === "DANGER" || pState === "CRITICAL" ? "#ff5c38" : pState === "UNSTABLE" ? "#ffbe4a" : "#6fe096";
+    drawHUDPlate(178, 14, 128, 58, `PRESS · ${pState}`, `${Math.round(sim.pressure)} BAR`, pColor);
+
+    // 3. Manometer Activation Count
+    drawHUDPlate(316, 14, 114, 58, "ACTIVATIONS", `${sim.activations}`, "#e9e0cc");
+
+    // 4. Combo & Heat
+    drawHUDPlate(440, 14, 92, 58, `HEAT ${sim.heat}`, `x${sim.combo}`, sim.combo >= 3 ? "#ffe066" : "#ff9d42");
+
+    // 5. Crucible Integrity + live Player Status tag
+    const ix = 542;
     const iy = 14;
-    const iw = 320;
+    const iw = 278;
     const ih = 58;
-    ctx.fillStyle = "rgba(18, 21, 27, 0.9)";
+    ctx.fillStyle = "rgba(18, 21, 27, 0.92)";
     ctx.strokeStyle = sim.integrity < 35 ? "#e2432e" : "rgba(197, 155, 67, 0.55)";
     ctx.lineWidth = 2;
     roundRect(ctx, ix, iy, iw, ih, 5);
     ctx.fill();
     ctx.stroke();
 
-    ctx.fillStyle = "#a89d89";
-    ctx.font = "700 10px 'Segoe UI', sans-serif";
-    ctx.textAlign = "left";
-    ctx.fillText("CRUCIBLE INTEGRITY", ix + 14, iy + 20);
-    ctx.textAlign = "right";
-    ctx.fillStyle = sim.integrity < 35 ? "#ff684a" : "#e9e0cc";
-    ctx.font = "800 12px ui-monospace, Consolas, monospace";
-    ctx.fillText(`${Math.ceil(sim.integrity)}%`, ix + iw - 14, iy + 20);
+    const opStatus =
+      player.invuln > 0
+        ? "HIT STUN"
+        : input.damper && !sim.damperCooldown && sim.damperEnergy > 0
+        ? "DAMPER ON"
+        : sim.nearbyManometer
+        ? "AT MANO"
+        : "NOMINAL";
+    const opColor =
+      opStatus === "HIT STUN" ? "#ff5c38" : opStatus === "DAMPER ON" ? "#6ab9ff" : opStatus === "AT MANO" ? "#ffe066" : "#6fe096";
 
-    const bx = ix + 14;
-    const by = iy + 30;
-    const bw = iw - 28;
+    ctx.fillStyle = "#a89d89";
+    ctx.font = "700 9px 'Segoe UI', sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText("INTEGRITY", ix + 12, iy + 18);
+
+    ctx.textAlign = "right";
+    ctx.fillStyle = opColor;
+    ctx.font = "800 9px ui-monospace, Consolas, monospace";
+    ctx.fillText(`● OP: ${opStatus}  ${Math.ceil(sim.integrity)}%`, ix + iw - 12, iy + 18);
+
+    const bx = ix + 12;
+    const by = iy + 28;
+    const bw = iw - 24;
     ctx.fillStyle = "#0b0d10";
-    ctx.fillRect(bx, by, bw, 16);
+    ctx.fillRect(bx, by, bw, 17);
     const col = sim.integrity > 60 ? "#d9a73e" : sim.integrity > 30 ? "#ff7d2a" : "#e2432e";
     ctx.fillStyle = col;
-    ctx.fillRect(bx + 2, by + 2, Math.max(0, (bw - 4) * (sim.integrity / 100)), 12);
+    ctx.fillRect(bx + 2, by + 2, Math.max(0, (bw - 4) * (sim.integrity / 100)), 13);
     ctx.strokeStyle = "rgba(255,255,255,0.12)";
-    ctx.strokeRect(bx, by, bw, 16);
+    ctx.strokeRect(bx, by, bw, 17);
 
-    // Pours counter next to integrity
-    drawHUDPlate(812, 14, 118, 58, "POURS", `${sim.pours}`, "#e9e0cc");
+    // 6. Objective Progress Panel (clears corner SFX/RESET buttons at x >= 1105)
+    const ox = 830;
+    const oy = 14;
+    const ow = 258;
+    const oh = 58;
+    const pourProg = Math.min(1, sim.pours / Math.max(1, sim.objTargetPours));
+    const actProg = Math.min(1, sim.activations / Math.max(1, sim.objTargetActs));
+    const totalProg = (pourProg + actProg) * 0.5;
+
+    ctx.fillStyle = "rgba(18, 21, 27, 0.92)";
+    ctx.strokeStyle = "rgba(197, 155, 67, 0.55)";
+    ctx.lineWidth = 1.8;
+    roundRect(ctx, ox, oy, ow, oh, 5);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = "#e5be67";
+    ctx.font = "700 9px 'Segoe UI', sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText(`SHIFT GOAL T${sim.objTier}`, ox + 12, oy + 17);
+
+    ctx.textAlign = "right";
+    ctx.fillStyle = "#d9cfb8";
+    ctx.font = "700 10px ui-monospace, Consolas, monospace";
+    ctx.fillText(`POUR ${sim.pours}/${sim.objTargetPours} · ACT ${sim.activations}/${sim.objTargetActs}`, ox + ow - 12, oy + 17);
+
+    const obx = ox + 12;
+    const oby = oy + 28;
+    const obw = ow - 24;
+    ctx.fillStyle = "#0b0d10";
+    ctx.fillRect(obx, oby, obw, 17);
+    ctx.fillStyle = totalProg >= 1 ? "#ffe066" : "#6fe096";
+    ctx.fillRect(obx + 2, oby + 2, (obw - 4) * totalProg, 13);
+    ctx.strokeStyle = "rgba(255,255,255,0.12)";
+    ctx.strokeRect(obx, oby, obw, 17);
+
+    // Lower-left warning annunciator panel
+    drawWarningIndicatorsPanel();
 
     // Linked Tank Pressure HUD Console (bottom-right deck beside controls)
     drawTankPressureHUD();
+  }
+
+  function drawWarningIndicatorsPanel() {
+    const wx = 20;
+    const wy = 545;
+    const ww = 152;
+    const wh = 112;
+
+    ctx.fillStyle = "rgba(16, 19, 25, 0.94)";
+    ctx.strokeStyle = sim.inDanger ? "#ff5c38" : "rgba(197, 155, 67, 0.52)";
+    ctx.lineWidth = sim.inDanger ? 2.2 : 1.8;
+    roundRect(ctx, wx, wy, ww, wh, 8);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = "#e5be67";
+    ctx.font = "800 9px 'Segoe UI', sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText("STATUS / ALERTS", wx + 12, wy + 18);
+
+    const blink = Math.sin(sim.time * 12) > 0;
+    const hazActive = steamVents.some((v) => v.phase !== "idle") || slagDrops.length > 0;
+    const manoReady = sim.auxCooldown <= 0 || sim.masterCooldown <= 0;
+
+    const leds = [
+      {
+        label: sim.pressure >= LIMITS.DANGER_HIGH ? "OVERPRESS!" : sim.pressure <= LIMITS.DANGER_LOW ? "LOW STALL!" : "PRESS OK",
+        active: sim.inDanger ? blink : sim.pressureState === "UNSTABLE",
+        col: sim.inDanger ? "#ff4e36" : sim.pressureState === "UNSTABLE" ? "#ffbe4a" : "#6fe096",
+      },
+      {
+        label: hazActive ? "HAZARD LIVE" : "DECK CLEAR",
+        active: hazActive ? blink : false,
+        col: hazActive ? "#ff9d2e" : "#5e6a73",
+      },
+      {
+        label: manoReady ? "MANO READY" : "COOLING...",
+        active: manoReady,
+        col: manoReady ? "#ffe066" : "#6c6454",
+      },
+    ];
+
+    for (let i = 0; i < leds.length; i++) {
+      const l = leds[i];
+      const ly = wy + 34 + i * 25;
+      ctx.fillStyle = "rgba(8, 10, 14, 0.85)";
+      roundRect(ctx, wx + 10, ly - 8, ww - 20, 20, 4);
+      ctx.fill();
+
+      ctx.fillStyle = l.active || l.col === "#6fe096" ? l.col : "#2a2e36";
+      ctx.beginPath();
+      ctx.arc(wx + 22, ly + 2, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = l.active ? "#fff2c2" : "#bfb49f";
+      ctx.font = "700 9px ui-monospace, Consolas, monospace";
+      ctx.textAlign = "left";
+      ctx.fillText(l.label, wx + 33, ly + 5);
+    }
   }
 
   function drawTankPressureHUD() {
