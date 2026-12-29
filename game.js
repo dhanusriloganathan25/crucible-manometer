@@ -274,6 +274,31 @@
   sim.auxManoLevel = 50;
   sim.auxManoVel = 0;
 
+  // Upgraded molten-slag U-tube physics (two coupled columns + slosh + rising bubbles)
+  sim.rightCol = 50;
+  sim.rightColVel = 0;
+  sim.leftCol = 50;
+  sim.leftColVel = 0;
+  sim.sloshAngle = 0;
+  sim.sloshVel = 0;
+  sim.ripplePhase = 0;
+  sim.prevManoVel = 0;
+  sim.dragColumn = null; // null | "left" | "right"
+  sim.hoverColumn = null;
+
+  const MANO_RECT = { px: 964, py: 122, pw: 236, ph: 400, tubeTop: 174, tubeBot: 470, leftX: 1032, rightX: 1112, tubeW: 34 };
+  const slagBubbles = [];
+  for (let i = 0; i < 18; i++) {
+    slagBubbles.push({
+      side: i % 2 === 0 ? "left" : "right",
+      t: Math.random(),          // 0 (bottom) .. 1 (top surface)
+      xOff: (Math.random() - 0.5) * 14,
+      r: 1.8 + Math.random() * 3.0,
+      speed: 0.18 + Math.random() * 0.28,
+      wobble: Math.random() * Math.PI * 2,
+    });
+  }
+
   // Initialize ambient rising embers
   for (let i = 0; i < 48; i++) {
     embers.push({
@@ -591,10 +616,40 @@
     if (e.code === "ShiftLeft" || e.code === "ShiftRight") input.damper = false;
   });
 
+  function hitTestManometerColumn(lx, ly) {
+    if (ly < MANO_RECT.tubeTop - 16 || ly > MANO_RECT.tubeBot + 6) return null;
+    if (Math.abs(lx - MANO_RECT.leftX) <= 34) return "left";
+    if (Math.abs(lx - MANO_RECT.rightX) <= 34) return "right";
+    return null;
+  }
+
+  function applyManometerDrag(ly) {
+    const frac = Math.max(0, Math.min(1, (MANO_RECT.tubeBot - ly) / (MANO_RECT.tubeBot - MANO_RECT.tubeTop)));
+    const val = frac * 100;
+    const targetPressure = sim.dragColumn === "left" ? 100 - val : val;
+    const delta = targetPressure - sim.pressure;
+    sim.pressure = Math.max(0, Math.min(100, targetPressure));
+    sim.pressureVel = Math.max(-95, Math.min(95, delta * 9.5));
+    sim.sloshVel += delta * 0.14;
+  }
+
   canvas.addEventListener("pointerdown", (e) => {
     if (mode !== "playing") return;
     audio.init();
     const { x, y } = screenToLogical(e.clientX, e.clientY);
+
+    // Check direct drag on either U-tube liquid column first
+    const colHit = hitTestManometerColumn(x, y);
+    if (colHit) {
+      canvas.setPointerCapture(e.pointerId);
+      input.pointerId = e.pointerId;
+      input.pointerAction = "manometer";
+      sim.dragColumn = colHit;
+      applyManometerDrag(y);
+      audio.playClank();
+      return;
+    }
+
     const hit = hitTestControl(x, y);
     if (!hit) return;
     canvas.setPointerCapture(e.pointerId);
@@ -615,10 +670,19 @@
     }
   });
 
+  canvas.addEventListener("pointermove", (e) => {
+    const { x, y } = screenToLogical(e.clientX, e.clientY);
+    sim.hoverColumn = mode === "playing" ? hitTestManometerColumn(x, y) : null;
+    if (sim.dragColumn && input.pointerId === e.pointerId && mode === "playing") {
+      applyManometerDrag(y);
+    }
+  });
+
   function clearPointer() {
     if (input.pointerAction === "intake") input.intake = false;
     if (input.pointerAction === "vent") input.vent = false;
     if (input.pointerAction === "damper") input.damper = false;
+    if (input.pointerAction === "manometer") sim.dragColumn = null;
     input.pointerId = null;
     input.pointerAction = null;
   }
@@ -822,11 +886,42 @@
       sim.shake = Math.max(sim.shake, 3);
     }
 
-    // Spring-damped glass manometer mercury column
+    // Spring-damped glass manometer dual molten-slag columns + slosh physics
     const mDiff = sim.pressure - sim.manometerLevel;
     sim.manometerVel += mDiff * 68 * dt;
     sim.manometerVel *= Math.pow(0.035, dt);
     sim.manometerLevel += sim.manometerVel * dt;
+
+    // Right (crucible) column responds quickly; left (reference) column lags slightly across the U-bend
+    const rTarget = sim.manometerLevel;
+    const lTarget = 100 - sim.manometerLevel;
+    sim.rightColVel += (rTarget - sim.rightCol) * 82 * dt;
+    sim.rightColVel *= Math.pow(0.04, dt);
+    sim.rightCol = Math.max(2, Math.min(98, sim.rightCol + sim.rightColVel * dt));
+
+    sim.leftColVel += (lTarget - sim.leftCol) * 58 * dt;
+    sim.leftColVel *= Math.pow(0.048, dt);
+    sim.leftCol = Math.max(2, Math.min(98, sim.leftCol + sim.leftColVel * dt));
+
+    // Surface slosh tilt & ripple wave driven by fluid acceleration
+    const fluidAccel = (sim.manometerVel - sim.prevManoVel) / Math.max(0.001, dt);
+    sim.prevManoVel = sim.manometerVel;
+    sim.sloshVel += Math.max(-28, Math.min(28, fluidAccel * 0.045)) * dt;
+    sim.sloshVel += -sim.sloshAngle * 46 * dt;
+    sim.sloshVel *= Math.pow(0.08, dt);
+    sim.sloshAngle = Math.max(-0.42, Math.min(0.42, sim.sloshAngle + sim.sloshVel * dt));
+    sim.ripplePhase += dt * (4.2 + Math.min(9, Math.abs(sim.manometerVel) * 0.14));
+
+    // Update rising slag bubbles inside both columns
+    const heatBoost = 1 + (sim.pressure / 100) * 0.9;
+    for (const b of slagBubbles) {
+      b.t += b.speed * heatBoost * dt;
+      if (b.t >= 0.98) {
+        b.t = 0.02 + Math.random() * 0.08;
+        b.side = Math.random() < 0.5 ? "left" : "right";
+        b.xOff = (Math.random() - 0.5) * 14;
+      }
+    }
 
     // Check band & danger states
     const dist = Math.abs(sim.pressure - sim.targetCenter);
@@ -1965,14 +2060,15 @@
 
   function drawManometerUTube() {
     // Panel frame on the right
-    const px = 964;
-    const py = 122;
-    const pw = 236;
-    const ph = 400;
+    const { px, py, pw, ph, tubeTop, tubeBot, leftX, rightX, tubeW } = MANO_RECT;
+    const tubeH = tubeBot - tubeTop;
+    const innerR = (tubeW - 6) * 0.5;
+    const uCenterX = (leftX + rightX) * 0.5;
+    const uRadius = (rightX - leftX) * 0.5;
 
     ctx.fillStyle = "#171b22";
-    ctx.strokeStyle = "#7a5f2c";
-    ctx.lineWidth = 3;
+    ctx.strokeStyle = sim.dragColumn ? "#ffe066" : "#7a5f2c";
+    ctx.lineWidth = sim.dragColumn ? 3.5 : 3;
     roundRect(ctx, px, py, pw, ph, 12);
     ctx.fill();
     ctx.stroke();
@@ -1987,97 +2083,173 @@
 
     // Header plate
     ctx.fillStyle = "#e5be67";
-    ctx.font = "800 13px 'Segoe UI', sans-serif";
+    ctx.font = "800 12px 'Segoe UI', sans-serif";
     ctx.textAlign = "center";
-    ctx.fillText("MANOMETER", px + pw / 2, py + 28);
+    ctx.fillText("SLAG MANOMETER", px + pw / 2, py + 24);
 
-    // U-tube geometry
-    const tubeTop = py + 52;
-    const tubeBot = py + ph - 52;
-    const tubeH = tubeBot - tubeTop;
-    const leftX = px + 68;
-    const rightX = px + 148;
-    const tubeW = 34;
+    // Subtle column sub-labels
+    ctx.fillStyle = "#9c917d";
+    ctx.font = "700 9px ui-monospace, Consolas, monospace";
+    ctx.fillText("REF L", leftX, py + 41);
+    ctx.fillText("CRUC R", rightX, py + 41);
 
-    // Background etched danger bands inside scale area
+    // Background etched danger bands behind right (process) column
     const dangerTopY = tubeTop + tubeH * (1 - 0.86);
     const dangerBotY = tubeTop + tubeH * (1 - 0.13);
     ctx.fillStyle = "rgba(226, 67, 46, 0.22)";
-    ctx.fillRect(rightX - 24, tubeTop, 48, dangerTopY - tubeTop);
+    ctx.fillRect(rightX - 23, tubeTop, 46, dangerTopY - tubeTop);
     ctx.fillStyle = "rgba(85, 168, 224, 0.20)";
-    ctx.fillRect(rightX - 24, dangerBotY, 48, tubeBot - dangerBotY);
+    ctx.fillRect(rightX - 23, dangerBotY, 46, tubeBot - dangerBotY);
 
     // Brass sliding Target Equilibrium Bracket on right tube
     const bandTop = tubeTop + tubeH * (1 - Math.min(100, sim.targetCenter + sim.targetHalfWidth) / 100);
     const bandBot = tubeTop + tubeH * (1 - Math.max(0, sim.targetCenter - sim.targetHalfWidth) / 100);
-    ctx.fillStyle = sim.inBand ? "rgba(255, 224, 90, 0.32)" : "rgba(197, 155, 67, 0.18)";
-    ctx.fillRect(rightX - 30, bandTop, 60, bandBot - bandTop);
+    ctx.fillStyle = sim.inBand ? "rgba(255, 224, 90, 0.30)" : "rgba(197, 155, 67, 0.16)";
+    ctx.fillRect(rightX - 29, bandTop, 58, bandBot - bandTop);
     ctx.strokeStyle = sim.inBand ? "#ffe066" : "#c59b43";
     ctx.lineWidth = sim.inBand ? 3 : 2;
-    ctx.strokeRect(rightX - 30, bandTop, 60, bandBot - bandTop);
+    ctx.strokeRect(rightX - 29, bandTop, 58, bandBot - bandTop);
 
-    // Glass tube dark cavity
+    // Helper for glass U-tube outer/inner path
     const drawUTubePath = () => {
       ctx.beginPath();
       ctx.moveTo(leftX, tubeTop);
       ctx.lineTo(leftX, tubeBot - 12);
-      ctx.arc((leftX + rightX) / 2, tubeBot - 12, (rightX - leftX) / 2, Math.PI, 0, true);
+      ctx.arc(uCenterX, tubeBot - 12, uRadius, Math.PI, 0, true);
       ctx.lineTo(rightX, tubeTop);
     };
 
+    // Dark recessed steel casing + glass cavity
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
-    ctx.strokeStyle = "#0b0d10";
-    ctx.lineWidth = tubeW + 8;
+    ctx.strokeStyle = "#090b0f";
+    ctx.lineWidth = tubeW + 10;
     drawUTubePath();
     ctx.stroke();
 
-    ctx.strokeStyle = "#1d222b";
+    ctx.strokeStyle = "#1b2028";
     ctx.lineWidth = tubeW;
     drawUTubePath();
     ctx.stroke();
 
-    // Glowing mercury/amber fluid inside U-tube
-    const rightFrac = Math.max(0, Math.min(1, sim.manometerLevel / 100));
-    const leftFrac = 1 - rightFrac; // U-tube balance mirror!
-    const rightFluidY = tubeTop + tubeH * (1 - rightFrac);
-    const leftFluidY = tubeTop + tubeH * (1 - leftFrac);
+    // Compute dual molten-slag column fluid levels
+    const leftVal = mode === "title" ? 100 - sim.manometerLevel : sim.leftCol;
+    const rightVal = mode === "title" ? sim.manometerLevel : sim.rightCol;
+    const leftFluidY = tubeTop + tubeH * (1 - Math.max(0.02, Math.min(0.98, leftVal / 100)));
+    const rightFluidY = tubeTop + tubeH * (1 - Math.max(0.02, Math.min(0.98, rightVal / 100)));
+    const rippleAmp = 2.0 + Math.min(5.5, Math.abs(sim.manometerVel) * 0.12 + Math.abs(sim.sloshVel) * 1.4);
 
+    // Clip molten slag strictly inside the glass U-tube interior
     ctx.save();
-    // Clip to tube interior
-    ctx.lineWidth = tubeW - 8;
-    ctx.strokeStyle = "#ff9d26";
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.lineWidth = tubeW - 6;
+    drawUTubePath();
+
+    // Incandescent multi-stop slag fluid fill via vertical gradient
+    const slagGrad = ctx.createLinearGradient(0, Math.min(leftFluidY, rightFluidY) - 10, 0, tubeBot + 42);
+    slagGrad.addColorStop(0, "#fff2ad");
+    slagGrad.addColorStop(0.18, sim.inDanger ? "#ff5c38" : sim.inBand ? "#ffdb58" : "#ffa828");
+    slagGrad.addColorStop(0.62, "#d13f10");
+    slagGrad.addColorStop(1, "#5c1304");
+
+    // Draw U-bend base molten pool + rising left & right columns
+    ctx.strokeStyle = slagGrad;
     ctx.beginPath();
-    ctx.moveTo(leftX, leftFluidY);
+    ctx.moveTo(leftX, leftFluidY + 2);
     ctx.lineTo(leftX, tubeBot - 12);
-    ctx.arc((leftX + rightX) / 2, tubeBot - 12, (rightX - leftX) / 2, Math.PI, 0, true);
-    ctx.lineTo(rightX, rightFluidY);
+    ctx.arc(uCenterX, tubeBot - 12, uRadius, Math.PI, 0, true);
+    ctx.lineTo(rightX, rightFluidY + 2);
     ctx.stroke();
 
-    // Hot fluid core glow
+    // Hot luminous inner core stream
     ctx.lineWidth = tubeW - 18;
-    ctx.strokeStyle = sim.inDanger ? "#ff4d36" : sim.inBand ? "#ffe87a" : "#ffca4a";
+    ctx.strokeStyle = sim.inDanger ? "rgba(255, 110, 72, 0.72)" : "rgba(255, 238, 152, 0.62)";
+    ctx.beginPath();
+    ctx.moveTo(leftX, leftFluidY + 6);
+    ctx.lineTo(leftX, tubeBot - 12);
+    ctx.arc(uCenterX, tubeBot - 12, uRadius, Math.PI, 0, true);
+    ctx.lineTo(rightX, rightFluidY + 6);
     ctx.stroke();
+
+    // Animated rising molten slag bubbles inside both columns
+    for (const b of slagBubbles) {
+      const isLeft = b.side === "left";
+      const colX = isLeft ? leftX : rightX;
+      const topY = isLeft ? leftFluidY : rightFluidY;
+      const colH = Math.max(12, tubeBot - 12 - topY);
+      const by = tubeBot - 12 - b.t * colH;
+      const bx = colX + b.xOff * 0.65 + Math.sin(sim.time * 4.5 + b.wobble) * 2.2;
+      ctx.fillStyle = `rgba(255, 245, 190, ${0.28 + (1 - b.t) * 0.35})`;
+      ctx.beginPath();
+      ctx.arc(bx, by, b.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Sloshing meniscus waves & dark slag dross flecks on BOTH column surfaces
+    const drawMeniscus = (cx, cy, phaseOffset, tiltSign) => {
+      const tilt = sim.sloshAngle * tiltSign * 14;
+      ctx.save();
+      ctx.fillStyle = "#fff5c2";
+      ctx.beginPath();
+      ctx.moveTo(cx - innerR, cy + 5);
+      for (let i = -innerR; i <= innerR; i += 4) {
+        const u = i / innerR;
+        const wave = Math.sin(sim.ripplePhase + u * 2.6 + phaseOffset) * rippleAmp;
+        const curve = (1 - u * u) * -2.2; // subtle concave meniscus tension
+        ctx.lineTo(cx + i, cy + u * tilt + wave + curve);
+      }
+      ctx.lineTo(cx + innerR, cy + 5);
+      ctx.closePath();
+      ctx.fill();
+
+      // Tiny cooling slag dross fleck drifting on surface
+      const drossX = cx + Math.sin(sim.ripplePhase * 0.45 + phaseOffset) * 6;
+      ctx.fillStyle = "#3a180c";
+      ctx.fillRect(drossX - 3, cy - 1 + tilt * 0.2, 6, 2.5);
+      ctx.restore();
+    };
+
+    drawMeniscus(leftX, leftFluidY, 0.0, 1);
+    drawMeniscus(rightX, rightFluidY, 1.8, -1);
     ctx.restore();
 
-    // Meniscus caps
-    ctx.fillStyle = "#fff2bd";
-    ctx.beginPath();
-    ctx.ellipse(leftX, leftFluidY, tubeW * 0.34, 4, 0, 0, Math.PI * 2);
-    ctx.ellipse(rightX, rightFluidY, tubeW * 0.34, 4, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Specular glass highlight stripe
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.22)";
+    // Specular glass highlight stripes along both tubes
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.26)";
     ctx.lineWidth = 3;
     ctx.beginPath();
-    ctx.moveTo(leftX - 8, tubeTop + 8);
-    ctx.lineTo(leftX - 8, tubeBot - 16);
-    ctx.moveTo(rightX - 8, tubeTop + 8);
-    ctx.lineTo(rightX - 8, tubeBot - 16);
+    ctx.moveTo(leftX - 9, tubeTop + 8);
+    ctx.lineTo(leftX - 9, tubeBot - 16);
+    ctx.moveTo(rightX - 9, tubeTop + 8);
+    ctx.lineTo(rightX - 9, tubeBot - 16);
     ctx.stroke();
 
-    // Graduation ticks & labels
+    // Interactive brass grab-slider tabs showing BOTH columns are adjustable
+    const drawGrabTab = (x, y, side, isLeft) => {
+      const hot = sim.dragColumn === side || sim.hoverColumn === side;
+      ctx.fillStyle = hot ? "#ffe066" : "#a88336";
+      ctx.strokeStyle = "#1d1609";
+      ctx.lineWidth = 1.5;
+      if (isLeft) {
+        ctx.beginPath();
+        ctx.moveTo(x - 21, y);
+        ctx.lineTo(x - 32, y - 6);
+        ctx.lineTo(x - 32, y + 6);
+        ctx.closePath();
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(x + 21, y);
+        ctx.lineTo(x + 32, y - 6);
+        ctx.lineTo(x + 32, y + 6);
+        ctx.closePath();
+      }
+      ctx.fill();
+      ctx.stroke();
+    };
+    drawGrabTab(leftX, leftFluidY, "left", true);
+    drawGrabTab(rightX, rightFluidY, "right", false);
+
+    // Graduation ticks & labels on right scale
     ctx.fillStyle = "#cfc3ad";
     ctx.font = "700 10px ui-monospace, Consolas, monospace";
     ctx.textAlign = "left";
@@ -2092,16 +2264,29 @@
       ctx.fillText(String(v), rightX + 34, y + 3);
     }
 
-    // Status LED at bottom
-    const statusText = sim.inDanger ? "CRITICAL" : sim.inBand ? "LOCKED" : "UNSTABLE";
-    const statusCol = sim.inDanger ? "#ff4e36" : sim.inBand ? "#ffe066" : "#a89c88";
+    // Differential head readout (L / R / Δh) + status LED at bottom
+    const deltaH = Math.round(rightVal - leftVal);
+    ctx.fillStyle = "rgba(10, 12, 16, 0.85)";
+    roundRect(ctx, px + 14, py + ph - 40, pw - 28, 30, 5);
+    ctx.fill();
+    ctx.strokeStyle = "rgba(197, 155, 67, 0.4)";
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    const statusCol = sim.inDanger ? "#ff4e36" : sim.inBand ? "#ffe066" : "#ffba4a";
     ctx.fillStyle = statusCol;
     ctx.beginPath();
-    ctx.arc(px + pw / 2 - 42, py + ph - 20, 5, 0, Math.PI * 2);
+    ctx.arc(px + 28, py + ph - 25, 4.5, 0, Math.PI * 2);
     ctx.fill();
-    ctx.font = "800 11px 'Segoe UI', sans-serif";
+
+    ctx.fillStyle = "#e8dec8";
+    ctx.font = "700 10px ui-monospace, Consolas, monospace";
     ctx.textAlign = "left";
-    ctx.fillText(statusText, px + pw / 2 - 30, py + ph - 16);
+    ctx.fillText(
+      `L:${String(Math.round(leftVal)).padStart(2, "0")}  R:${String(Math.round(rightVal)).padStart(2, "0")}  Δh:${deltaH >= 0 ? "+" : ""}${deltaH}`,
+      px + 40,
+      py + ph - 21
+    );
   }
 
   function drawDiegeticControls() {
