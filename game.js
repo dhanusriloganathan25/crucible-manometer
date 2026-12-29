@@ -35,7 +35,7 @@
     intake: { x: 185, y: 545, w: 145, h: 112, label: "STOKE", key: "W / ↑" },
     vent: { x: 350, y: 545, w: 145, h: 112, label: "VENT", key: "S / ↓" },
     pour: { x: 520, y: 545, w: 235, h: 112, label: "POUR BATCH", key: "SPACE" },
-    damper: { x: 780, y: 545, w: 165, h: 112, label: "DAMPER", key: "A / D" },
+    damper: { x: 780, y: 545, w: 165, h: 112, label: "DAMPER", key: "SHIFT" },
   };
 
   // Game state
@@ -178,11 +178,32 @@
 
   // Input state
   const input = {
+    left: false,
+    right: false,
     intake: false,
     vent: false,
     damper: false,
     pointerId: null,
     pointerAction: null,
+  };
+
+  // Foundry Operator (player character) state & deck boundaries
+  const player = {
+    x: 638,
+    y: 534,          // standing footline on iron deck
+    vx: 0,
+    facing: 1,       // +1 right, -1 left
+    walkPhase: 0,
+    idlePhase: 0,
+    stepTimer: 0,
+    actionTimer: 0,
+    actionType: "",  // "" | "pour" | "bump"
+    squash: 1,       // subtle vertical squash/stretch on pour/boundary hit
+    minX: 70,        // left deck steel boundary stop
+    maxX: 1210,      // right deck steel boundary stop
+    maxSpeed: 340,
+    accel: 2100,
+    friction: 11.5,
   };
 
   // Simulation state
@@ -300,9 +321,18 @@
     sparks.length = 0;
     steams.length = 0;
     popups.length = 0;
+    input.left = false;
+    input.right = false;
     input.intake = false;
     input.vent = false;
     input.damper = false;
+    player.x = 638;
+    player.vx = 0;
+    player.facing = 1;
+    player.walkPhase = 0;
+    player.actionTimer = 0;
+    player.actionType = "";
+    player.squash = 1;
   }
 
   function startGame() {
@@ -409,6 +439,11 @@
       // Drop a fresh glowing ingot onto the right cooling conveyor
       ingotItems.unshift({ x: 780, w: isPerfect ? 46 : 38, h: 16, heat: 1.0 });
       if (ingotItems.length > 9) ingotItems.pop();
+
+      // Trigger player heave/pour animation
+      player.actionType = "pour";
+      player.actionTimer = 0.48;
+      player.squash = 0.88;
 
       // Advance Heat level every 3 pours
       const newHeat = 1 + Math.floor(sim.pours / 3);
@@ -538,22 +573,22 @@
     if (mode !== "playing") return;
 
     audio.init();
+    if (e.code === "KeyA" || e.code === "ArrowLeft") input.left = true;
+    if (e.code === "KeyD" || e.code === "ArrowRight") input.right = true;
     if (e.code === "KeyW" || e.code === "ArrowUp") input.intake = true;
     if (e.code === "KeyS" || e.code === "ArrowDown") input.vent = true;
-    if (e.code === "KeyA" || e.code === "KeyD" || e.code === "ArrowLeft" || e.code === "ArrowRight") {
-      input.damper = true;
-    }
+    if (e.code === "ShiftLeft" || e.code === "ShiftRight") input.damper = true;
     if (e.code === "Space" && !e.repeat) {
       attemptPour();
     }
   });
 
   window.addEventListener("keyup", (e) => {
+    if (e.code === "KeyA" || e.code === "ArrowLeft") input.left = false;
+    if (e.code === "KeyD" || e.code === "ArrowRight") input.right = false;
     if (e.code === "KeyW" || e.code === "ArrowUp") input.intake = false;
     if (e.code === "KeyS" || e.code === "ArrowDown") input.vent = false;
-    if (e.code === "KeyA" || e.code === "KeyD" || e.code === "ArrowLeft" || e.code === "ArrowRight") {
-      input.damper = false;
-    }
+    if (e.code === "ShiftLeft" || e.code === "ShiftRight") input.damper = false;
   });
 
   canvas.addEventListener("pointerdown", (e) => {
@@ -638,6 +673,9 @@
     sim.auxManoVel += (auxTarget - sim.auxManoLevel) * 52 * dt;
     sim.auxManoVel *= Math.pow(0.06, dt);
     sim.auxManoLevel += sim.auxManoVel * dt;
+
+    // Update foundry operator character movement, animations, and boundaries
+    updatePlayer(dt);
 
     // Ambient embers always drift
     for (const em of embers) {
@@ -874,12 +912,259 @@
     drawAuxManometer();
     drawCrucibleFurnace();
     drawManometerUTube();
+    drawPlayerCharacter();
     drawDiegeticControls();
     drawParticles();
     drawTopHUD();
     drawBannerAndPopups();
     drawVignetteAndFlashes();
 
+    ctx.restore();
+  }
+
+  function updatePlayer(dt) {
+    player.idlePhase += dt * 3.2;
+    player.squash += (1 - player.squash) * Math.min(1, dt * 12);
+    if (player.actionTimer > 0) {
+      player.actionTimer = Math.max(0, player.actionTimer - dt);
+      if (player.actionTimer === 0) player.actionType = "";
+    }
+
+    if (mode !== "playing") {
+      // Gentle idle settle on title/gameover screens
+      player.vx *= Math.exp(-8 * dt);
+      return;
+    }
+
+    const moveDir = (input.right ? 1 : 0) - (input.left ? 1 : 0);
+    if (moveDir !== 0) {
+      player.vx += moveDir * player.accel * dt;
+      player.facing = moveDir;
+    } else {
+      // Smooth exponential friction stop
+      player.vx *= Math.exp(-player.friction * dt);
+      if (Math.abs(player.vx) < 2) player.vx = 0;
+    }
+
+    // Clamp max horizontal speed
+    if (player.vx > player.maxSpeed) player.vx = player.maxSpeed;
+    if (player.vx < -player.maxSpeed) player.vx = -player.maxSpeed;
+
+    player.x += player.vx * dt;
+
+    // Movement boundaries with soft steel bumper feedback
+    if (player.x < player.minX) {
+      if (player.vx < -60) {
+        spawnSpark(player.minX - 18, player.y - 26, 4, 110, "#ffbe55");
+        player.squash = 0.92;
+      }
+      player.x = player.minX;
+      player.vx = 0;
+    } else if (player.x > player.maxX) {
+      if (player.vx > 60) {
+        spawnSpark(player.maxX + 18, player.y - 26, 4, 110, "#ffbe55");
+        player.squash = 0.92;
+      }
+      player.x = player.maxX;
+      player.vx = 0;
+    }
+
+    // Walk cycle animation & subtle footstep dust/ember puffs
+    const speedRatio = Math.abs(player.vx) / player.maxSpeed;
+    if (speedRatio > 0.08) {
+      player.walkPhase += dt * (8.5 + speedRatio * 7.5);
+      player.stepTimer -= dt;
+      if (player.stepTimer <= 0) {
+        player.stepTimer = 0.24 - speedRatio * 0.08;
+        spawnSteam(player.x - player.facing * 8, player.y - 2, -player.facing * 0.35, -0.22, 1, true);
+      }
+    } else {
+      player.stepTimer = 0.08;
+    }
+  }
+
+  function drawPlayerCharacter() {
+    // Draw steel deck boundary stops at left & right edges of walkable zone
+    for (const bx of [player.minX - 30, player.maxX + 18]) {
+      ctx.fillStyle = "#222730";
+      ctx.fillRect(bx, 496, 12, 38);
+      ctx.fillStyle = "#c59b43";
+      for (let sy = 500; sy < 530; sy += 9) {
+        ctx.fillRect(bx + 2, sy, 8, 4);
+      }
+      ctx.strokeStyle = "#0e1014";
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(bx, 496, 12, 38);
+    }
+
+    const x = player.x;
+    const y = player.y;
+    const speedRatio = Math.min(1, Math.abs(player.vx) / player.maxSpeed);
+    const moving = speedRatio > 0.08;
+    const stride = moving ? Math.sin(player.walkPhase) : 0;
+    const bob = moving
+      ? Math.abs(Math.sin(player.walkPhase)) * 4.5 * speedRatio
+      : Math.sin(player.idlePhase) * 1.4;
+    const lean = (player.vx / player.maxSpeed) * 0.16;
+    const brace = input.damper && !sim.damperCooldown && sim.damperEnergy > 0 ? 5 : 0;
+
+    // Grounded contact shadow on iron deck
+    ctx.fillStyle = "rgba(0, 0, 0, 0.52)";
+    ctx.beginPath();
+    ctx.ellipse(x, y + 2, 22 + speedRatio * 5, 6, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Soft warm furnace bounce highlight under boots
+    ctx.fillStyle = "rgba(255, 132, 32, 0.16)";
+    ctx.beginPath();
+    ctx.ellipse(x, y + 1, 24, 5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(player.facing, player.squash);
+    ctx.rotate(lean);
+    ctx.translate(0, -bob + brace);
+
+    // Back leg & heavy steel-toe boot
+    const legSwing = stride * 12;
+    drawOperatorLeg(-5 - legSwing * 0.45, -24, -legSwing * 0.75, "#1a1e24", "#0f1115");
+
+    // Back arm (raises on vent/pour/stoke)
+    const backArmAng =
+      player.actionType === "pour"
+        ? -1.2
+        : input.intake
+        ? -1.35 + Math.sin(sim.time * 16) * 0.12
+        : input.vent
+        ? -0.95
+        : -stride * 0.65;
+    drawOperatorArm(-10, -56, backArmAng, "#2a303a", "#7f552d");
+
+    // Torso — dark foundry canvas jacket + riveted leather apron
+    ctx.fillStyle = "#262c36";
+    ctx.strokeStyle = "#101216";
+    ctx.lineWidth = 2;
+    roundRect(ctx, -15, -62, 30, 38, 7);
+    ctx.fill();
+    ctx.stroke();
+
+    // Leather heat apron
+    ctx.fillStyle = "#5c341d";
+    roundRect(ctx, -11, -56, 22, 34, 4);
+    ctx.fill();
+    ctx.strokeStyle = "#2c170b";
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // Brass tool belt & buckle
+    ctx.fillStyle = "#1d1a16";
+    ctx.fillRect(-15, -34, 30, 6);
+    ctx.fillStyle = "#d9ad4c";
+    ctx.fillRect(-4, -35, 8, 8);
+
+    // Shoulder pauldron trim
+    ctx.fillStyle = "#9c7631";
+    roundRect(ctx, -16, -64, 32, 8, 4);
+    ctx.fill();
+
+    // Front leg & boot
+    drawOperatorLeg(5 + legSwing * 0.45, -24, legSwing * 0.75, "#252b34", "#14171c");
+
+    // Welding helmet / hard-hat head
+    ctx.save();
+    ctx.translate(0, -76 + (moving ? Math.cos(player.walkPhase * 2) * 1.1 : 0));
+
+    // Helmet dome
+    ctx.fillStyle = "#353b45";
+    ctx.strokeStyle = "#111317";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(0, 0, 14.5, Math.PI * 0.9, Math.PI * 2.1);
+    ctx.lineTo(14, 9);
+    ctx.lineTo(-14, 9);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Brass brim / ridge
+    ctx.fillStyle = "#c59b43";
+    ctx.fillRect(-14, -4, 31, 4);
+    ctx.fillStyle = "#8a6827";
+    ctx.fillRect(-3, -15, 6, 11);
+
+    // Glowing amber welding goggles visor
+    const visorPulse = 0.8 + Math.sin(sim.time * 4.5) * 0.15;
+    ctx.fillStyle = "#181410";
+    roundRect(ctx, 1, 0, 14, 8, 3);
+    ctx.fill();
+    ctx.fillStyle = sim.inDanger
+      ? `rgba(255, 84, 52, ${visorPulse})`
+      : sim.inBand
+      ? `rgba(255, 232, 108, ${visorPulse})`
+      : `rgba(255, 168, 52, ${visorPulse})`;
+    roundRect(ctx, 3, 2, 10, 4, 2);
+    ctx.fill();
+    ctx.restore();
+
+    // Front arm with insulated glove & wrench during pour/action
+    const frontArmAng =
+      player.actionType === "pour"
+        ? -1.45 + Math.sin((1 - player.actionTimer / 0.48) * Math.PI) * 1.1
+        : input.intake
+        ? -1.1 + Math.sin(sim.time * 16) * 0.18
+        : input.vent
+        ? -0.75 + Math.cos(sim.time * 12) * 0.08
+        : stride * 0.65;
+    drawOperatorArm(10, -56, frontArmAng, "#363e4a", "#9c6230", player.actionType === "pour" || input.intake);
+
+    ctx.restore();
+  }
+
+  function drawOperatorLeg(x, y, offsetX, pantsCol, bootCol) {
+    ctx.strokeStyle = pantsCol;
+    ctx.lineWidth = 9;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(x + offsetX, -5);
+    ctx.stroke();
+
+    ctx.fillStyle = bootCol;
+    roundRect(ctx, x + offsetX - 6, -8, 15, 8, 3);
+    ctx.fill();
+  }
+
+  function drawOperatorArm(x, y, angle, sleeveCol, gloveCol, holdWrench = false) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(angle);
+    ctx.strokeStyle = sleeveCol;
+    ctx.lineWidth = 8;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(0, 22);
+    ctx.stroke();
+
+    ctx.fillStyle = gloveCol;
+    ctx.beginPath();
+    ctx.arc(0, 23, 5, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (holdWrench) {
+      ctx.strokeStyle = "#b8c0cc";
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.moveTo(0, 23);
+      ctx.lineTo(14, 16);
+      ctx.stroke();
+      ctx.strokeStyle = "#e0b860";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(16, 15, 4, 0.4, Math.PI * 1.7);
+      ctx.stroke();
+    }
     ctx.restore();
   }
 
