@@ -286,6 +286,16 @@
   sim.dragColumn = null; // null | "left" | "right"
   sim.hoverColumn = null;
 
+  // Explicit pressure zone thresholds (BAR)
+  const LIMITS = {
+    CRITICAL_LOW: 6,
+    DANGER_LOW: 16,
+    SAFE_LOW: 28,
+    SAFE_HIGH: 72,
+    DANGER_HIGH: 84,
+    CRITICAL_HIGH: 95,
+  };
+
   // Linked industrial molten-slag tanks with individual pressure values
   const tanks = [
     { id: "VAT-01", source: "left",  pressure: 54, vel: 0, bias:  4, lag: 2.2, x: 12,   y: 126, w: 92, h: 306 },
@@ -949,10 +959,23 @@
       tk.pressure = Math.max(0, Math.min(100, tk.pressure + tk.vel * dt));
     }
 
-    // Check band & danger states
+    // Evaluate explicit Safe / Unstable / Danger / Critical pressure limits
     const dist = Math.abs(sim.pressure - sim.targetCenter);
     sim.inBand = dist <= sim.targetHalfWidth;
-    sim.inDanger = sim.pressure >= 86 || sim.pressure <= 13;
+    if (sim.pressure >= LIMITS.CRITICAL_HIGH) {
+      sim.pressureState = "CRITICAL";
+      endGame("CRITICAL OVERPRESSURE");
+      return;
+    }
+    if (sim.pressure <= LIMITS.CRITICAL_LOW) {
+      sim.pressureState = "CRITICAL";
+      endGame("CRITICAL LOW STALL");
+      return;
+    }
+
+    const inWarn = sim.pressure < LIMITS.SAFE_LOW || sim.pressure > LIMITS.SAFE_HIGH;
+    sim.inDanger = sim.pressure >= LIMITS.DANGER_HIGH || sim.pressure <= LIMITS.DANGER_LOW;
+    sim.pressureState = sim.inDanger ? "DANGER" : inWarn ? "UNSTABLE" : "SAFE";
 
     if (sim.inBand) {
       sim.lockStreak += dt;
@@ -966,15 +989,16 @@
       sim.batchCharge = Math.min(100, sim.batchCharge + 3.2 * dt);
     }
 
-    // Structural damage in extreme zones
+    // Structural damage in dangerous zones (plus faster drain closer to critical)
     if (sim.inDanger) {
-      const severity = sim.pressure >= 93 || sim.pressure <= 6 ? 19 : 10.5;
+      const nearCrit = sim.pressure >= 90 || sim.pressure <= 11;
+      const severity = nearCrit ? 22 : 11;
       sim.integrity = Math.max(0, sim.integrity - severity * dt);
-      sim.shake = Math.max(sim.shake, sim.pressure >= 86 ? 4.5 : 2.8);
-      if (Math.random() < 0.35) {
+      sim.shake = Math.max(sim.shake, sim.pressure >= LIMITS.DANGER_HIGH ? 5.2 : 3.2);
+      if (Math.random() < 0.38) {
         spawnSpark(638 + (Math.random() - 0.5) * 140, 340 + (Math.random() - 0.5) * 90, 1, 180, "#ff5c33");
       }
-      if (sim.pressure >= 86 && Math.random() < 0.5) {
+      if (sim.pressure >= LIMITS.DANGER_HIGH && Math.random() < 0.55) {
         spawnSteam(1062, 118, 0.2, -1, 1, true);
       }
       if (sim.integrity < 65 && sim.cracks.length < 4 && Math.random() < 0.04) {
@@ -986,7 +1010,7 @@
         });
       }
       if (sim.integrity <= 0) {
-        endGame(sim.pressure >= 86 ? "OVERPRESSURE RUPTURE" : "THERMAL STALL");
+        endGame(sim.pressure >= LIMITS.DANGER_HIGH ? "OVERPRESSURE RUPTURE" : "THERMAL STALL");
       }
     } else if (sim.inBand) {
       // Tiny stabilization regen while locked
@@ -2131,13 +2155,29 @@
     ctx.fillText("REF L", leftX, py + 41);
     ctx.fillText("CRUC R", rightX, py + 41);
 
-    // Background etched danger bands behind right (process) column
-    const dangerTopY = tubeTop + tubeH * (1 - 0.86);
-    const dangerBotY = tubeTop + tubeH * (1 - 0.13);
-    ctx.fillStyle = "rgba(226, 67, 46, 0.22)";
-    ctx.fillRect(rightX - 23, tubeTop, 46, dangerTopY - tubeTop);
-    ctx.fillStyle = "rgba(85, 168, 224, 0.20)";
-    ctx.fillRect(rightX - 23, dangerBotY, 46, tubeBot - dangerBotY);
+    // Background etched SAFE / UNSTABLE / DANGER / CRITICAL limit zones behind right column
+    const yAt = (val) => tubeTop + tubeH * (1 - val / 100);
+    // Safe zone tint
+    ctx.fillStyle = "rgba(92, 198, 128, 0.08)";
+    ctx.fillRect(rightX - 23, yAt(LIMITS.SAFE_HIGH), 46, yAt(LIMITS.SAFE_LOW) - yAt(LIMITS.SAFE_HIGH));
+    // Danger high/low zones
+    ctx.fillStyle = "rgba(226, 67, 46, 0.24)";
+    ctx.fillRect(rightX - 23, tubeTop, 46, yAt(LIMITS.DANGER_HIGH) - tubeTop);
+    ctx.fillStyle = "rgba(85, 168, 224, 0.22)";
+    ctx.fillRect(rightX - 23, yAt(LIMITS.DANGER_LOW), 46, tubeBot - yAt(LIMITS.DANGER_LOW));
+
+    // Critical limit dashed lines
+    ctx.save();
+    ctx.setLineDash([4, 3]);
+    ctx.strokeStyle = "#ff4e36";
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(rightX - 26, yAt(LIMITS.CRITICAL_HIGH));
+    ctx.lineTo(rightX + 26, yAt(LIMITS.CRITICAL_HIGH));
+    ctx.moveTo(rightX - 26, yAt(LIMITS.CRITICAL_LOW));
+    ctx.lineTo(rightX + 26, yAt(LIMITS.CRITICAL_LOW));
+    ctx.stroke();
+    ctx.restore();
 
     // Brass sliding Target Equilibrium Bracket on right tube
     const bandTop = tubeTop + tubeH * (1 - Math.min(100, sim.targetCenter + sim.targetHalfWidth) / 100);
@@ -2480,10 +2520,12 @@
     ctx.font = "800 10px 'Segoe UI', sans-serif";
     ctx.textAlign = "left";
     ctx.fillText("LINKED TANK PRESSURES", hx + 14, hy + 18);
+    // Color-coded pressure state tag in console header
     ctx.textAlign = "right";
-    ctx.fillStyle = "#9c917d";
-    ctx.font = "700 9px ui-monospace, Consolas, monospace";
-    ctx.fillText("L/R COUPLED", hx + hw - 14, hy + 18);
+    const stLabel = sim.pressureState || "SAFE";
+    ctx.fillStyle = stLabel === "DANGER" || stLabel === "CRITICAL" ? "#ff5c38" : stLabel === "UNSTABLE" ? "#ffbe4a" : "#6fe096";
+    ctx.font = "800 9px ui-monospace, Consolas, monospace";
+    ctx.fillText(`● ${stLabel}`, hx + hw - 14, hy + 18);
 
     const colW = (hw - 36) / 2;
     const rowH = 38;
@@ -2544,7 +2586,31 @@
   }
 
   function drawBannerAndPopups() {
-    if (sim.bannerTimer > 0 && mode === "playing") {
+    // Persistent pressure instability / danger warning banner
+    if (mode === "playing" && (sim.pressureState === "UNSTABLE" || sim.pressureState === "DANGER")) {
+      const pulse = 0.65 + 0.35 * Math.sin(sim.time * (sim.inDanger ? 14 : 7));
+      const isHigh = sim.pressure > 50;
+      const msg = sim.inDanger
+        ? isHigh
+          ? `▲ DANGER: ${Math.round(sim.pressure)} BAR — VENT BEFORE ${LIMITS.CRITICAL_HIGH} BAR!`
+          : `▼ DANGER: ${Math.round(sim.pressure)} BAR — STOKE ABOVE ${LIMITS.CRITICAL_LOW} BAR!`
+        : `⚠ PRESSURE UNSTABLE (${Math.round(sim.pressure)} BAR) — STABILIZE`;
+      const col = sim.inDanger ? "#ff4e36" : "#ffbe4a";
+
+      ctx.save();
+      ctx.globalAlpha = pulse;
+      ctx.fillStyle = "rgba(18, 10, 8, 0.88)";
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 2;
+      roundRect(ctx, 412, 86, 452, 34, 5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = col;
+      ctx.font = "900 12px 'Segoe UI', sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(msg, 638, 108);
+      ctx.restore();
+    } else if (sim.bannerTimer > 0 && mode === "playing") {
       const a = Math.min(1, sim.bannerTimer * 1.6);
       ctx.save();
       ctx.globalAlpha = a;
@@ -2582,6 +2648,18 @@
     vig.addColorStop(1, "rgba(0,0,0,0.62)");
     ctx.fillStyle = vig;
     ctx.fillRect(0, 0, W, H);
+
+    if (mode === "playing" && sim.inDanger) {
+      const edgePulse = (0.14 + 0.14 * Math.sin(sim.time * 12));
+      ctx.strokeStyle = `rgba(226, 67, 46, ${edgePulse + 0.18})`;
+      ctx.lineWidth = 10;
+      ctx.strokeRect(5, 5, W - 10, H - 10);
+    } else if (mode === "playing" && sim.pressureState === "UNSTABLE") {
+      const edgePulse = (0.07 + 0.06 * Math.sin(sim.time * 6));
+      ctx.strokeStyle = `rgba(255, 190, 74, ${edgePulse + 0.08})`;
+      ctx.lineWidth = 6;
+      ctx.strokeRect(3, 3, W - 6, H - 6);
+    }
 
     if (sim.hitFlash > 0) {
       ctx.fillStyle = `rgba(226, 67, 46, ${sim.hitFlash * 0.28})`;
