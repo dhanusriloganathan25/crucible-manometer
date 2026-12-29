@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <title>Crucible Manometer</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="foundry-viewport">
+    <canvas id="gameCanvas" aria-label="Crucible Manometer 2D foundry game"></canvas>
+
+    <!-- Minimal top bar for audio / fullscreen / quick help -->
+    <div class="corner-controls">
+      <button id="muteBtn" class="iron-btn" type="button" title="Toggle Audio (M)">SFX: ON</button>
+      <button id="restartBtn" class="iron-btn" type="button" title="Restart Shift (R)">RESET</button>
+    </div>
+
+    <!-- Title Overlay -->
+    <div id="titleOverlay" class="overlay visible">
+      <div class="plate-panel">
+        <div class="rivet tl"></div>
+        <div class="rivet tr"></div>
+        <div class="rivet bl"></div>
+        <div class="rivet br"></div>
+        <div class="eyebrow">FOUNDRY SECTOR IV &bull; FURNACE CONTROL</div>
+        <h1>CRUCIBLE<br /><span>MANOMETER</span></h1>
+        <p class="subtitle">
+          Hold furnace pressure inside the brass equilibrium band. Tap molten batches before the seams blow.
+        </p>
+        <div class="controls-grid">
+          <div class="ctrl-item"><kbd>W</kbd> / <kbd>&uarr;</kbd> <span>Stoke Intake</span></div>
+          <div class="ctrl-item"><kbd>S</kbd> / <kbd>&darr;</kbd> <span>Vent Steam</span></div>
+          <div class="ctrl-item"><kbd>SPACE</kbd> <span>Pour Batch</span></div>
+          <div class="ctrl-item"><kbd>A</kbd> / <kbd>D</kbd> <span>Damper Lock</span></div>
+        </div>
+        <button id="startBtn" class="brass-btn" type="button">IGNITE FURNACE</button>
+        <div class="high-score-line">BEST YIELD: <span id="titleBest">0</span></div>
+      </div>
+    </div>
+
+    <!-- Game Over Overlay -->
+    <div id="gameOverOverlay" class="overlay">
+      <div class="plate-panel danger">
+        <div class="rivet tl"></div>
+        <div class="rivet tr"></div>
+        <div class="rivet bl"></div>
+        <div class="rivet br"></div>
+        <div class="eyebrow" id="failReason">CRUCIBLE RUPTURE</div>
+        <h2 id="endTitle">SHIFT ENDED</h2>
+        <div class="stats-row">
+          <div class="stat-box">
+            <span class="stat-label">YIELD SCORE</span>
+            <span class="stat-value" id="finalScore">0</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">BEST YIELD</span>
+            <span class="stat-value" id="finalBest">0</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">POURS</span>
+            <span class="stat-value" id="finalPours">0</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">HEAT</span>
+            <span class="stat-value" id="finalHeat">1</span>
+          </div>
+        </div>
+        <button id="retryBtn" class="brass-btn" type="button">RE-IGNITE FURNACE</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="game.js"></script>
+</body>
+</html>

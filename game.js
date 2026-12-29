@@ -1,0 +1,2047 @@
+/* Crucible Manometer — Single-Screen 2D Industrial Foundry Game */
+(() => {
+  "use strict";
+
+  // Logical coordinate system (scales smoothly inside any viewport)
+  const W = 1280;
+  const H = 720;
+  const STORAGE_KEY = "crucible_manometer_best_v1";
+
+  const canvas = document.getElementById("gameCanvas");
+  const ctx = canvas.getContext("2d");
+
+  // UI elements
+  const titleOverlay = document.getElementById("titleOverlay");
+  const gameOverOverlay = document.getElementById("gameOverOverlay");
+  const startBtn = document.getElementById("startBtn");
+  const retryBtn = document.getElementById("retryBtn");
+  const muteBtn = document.getElementById("muteBtn");
+  const restartBtn = document.getElementById("restartBtn");
+  const titleBest = document.getElementById("titleBest");
+  const finalScore = document.getElementById("finalScore");
+  const finalBest = document.getElementById("finalBest");
+  const finalPours = document.getElementById("finalPours");
+  const finalHeat = document.getElementById("finalHeat");
+  const failReason = document.getElementById("failReason");
+  const endTitle = document.getElementById("endTitle");
+
+  // Viewport transform state for pointer hit-testing
+  let viewScale = 1;
+  let viewOffsetX = 0;
+  let viewOffsetY = 0;
+
+  // Interactive diegetic valve regions (logical coordinates)
+  const CONTROLS = {
+    intake: { x: 185, y: 545, w: 145, h: 112, label: "STOKE", key: "W / ↑" },
+    vent: { x: 350, y: 545, w: 145, h: 112, label: "VENT", key: "S / ↓" },
+    pour: { x: 520, y: 545, w: 235, h: 112, label: "POUR BATCH", key: "SPACE" },
+    damper: { x: 780, y: 545, w: 165, h: 112, label: "DAMPER", key: "A / D" },
+  };
+
+  // Game state
+  let mode = "title"; // "title" | "playing" | "gameover"
+  let bestScore = Number(localStorage.getItem(STORAGE_KEY) || 0);
+  titleBest.textContent = bestScore.toLocaleString();
+
+  // Persistent visual layers
+  let brickPattern = null;
+  let noiseCanvas = null;
+
+  // Procedural Web Audio engine
+  const audio = {
+    ctx: null,
+    muted: false,
+    rumbleGain: null,
+    hissGain: null,
+    hissFilter: null,
+    alarmTimer: 0,
+    unlocked: false,
+
+    init() {
+      if (this.unlocked) return;
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      this.ctx = new AudioCtx();
+      this.unlocked = true;
+
+      // Low furnace rumble (brownish filtered noise)
+      const bufSize = this.ctx.sampleRate * 2;
+      const noiseBuf = this.ctx.createBuffer(1, bufSize, this.ctx.sampleRate);
+      const data = noiseBuf.getChannelData(0);
+      let last = 0;
+      for (let i = 0; i < bufSize; i++) {
+        const white = Math.random() * 2 - 1;
+        data[i] = (last + 0.03 * white) / 1.03;
+        last = data[i];
+        data[i] *= 2.8;
+      }
+
+      const rumble = this.ctx.createBufferSource();
+      rumble.buffer = noiseBuf;
+      rumble.loop = true;
+      const rumbleFilter = this.ctx.createBiquadFilter();
+      rumbleFilter.type = "lowpass";
+      rumbleFilter.frequency.value = 110;
+      this.rumbleGain = this.ctx.createGain();
+      this.rumbleGain.gain.value = 0;
+      rumble.connect(rumbleFilter).connect(this.rumbleGain).connect(this.ctx.destination);
+      rumble.start();
+
+      // Steam hiss (bandpass white noise)
+      const hissBuf = this.ctx.createBuffer(1, bufSize, this.ctx.sampleRate);
+      const hData = hissBuf.getChannelData(0);
+      for (let i = 0; i < bufSize; i++) hData[i] = Math.random() * 2 - 1;
+
+      const hiss = this.ctx.createBufferSource();
+      hiss.buffer = hissBuf;
+      hiss.loop = true;
+      this.hissFilter = this.ctx.createBiquadFilter();
+      this.hissFilter.type = "bandpass";
+      this.hissFilter.frequency.value = 2400;
+      this.hissFilter.Q.value = 1.4;
+      this.hissGain = this.ctx.createGain();
+      this.hissGain.gain.value = 0;
+      hiss.connect(this.hissFilter).connect(this.hissGain).connect(this.ctx.destination);
+      hiss.start();
+    },
+
+    updateAmbient(dt, pressure, isStoking, isVenting, inDanger) {
+      if (!this.ctx) return;
+      if (this.ctx.state === "suspended" && !this.muted) {
+        this.ctx.resume().catch(() => {});
+      }
+      const active = mode === "playing" && !this.muted;
+      const t = this.ctx.currentTime;
+      const rumbleTarget = active ? 0.05 + (pressure / 100) * 0.08 + (isStoking ? 0.06 : 0) : 0.015 * (this.muted ? 0 : 1);
+      const hissTarget = active && isVenting ? 0.14 : active && pressure > 82 ? 0.045 : 0;
+
+      this.rumbleGain.gain.setTargetAtTime(rumbleTarget, t, 0.08);
+      this.hissGain.gain.setTargetAtTime(hissTarget, t, 0.05);
+
+      if (active && inDanger) {
+        this.alarmTimer -= dt;
+        if (this.alarmTimer <= 0) {
+          this.alarmTimer = 0.58;
+          this.tone(pressure > 85 ? 620 : 210, 0.08, "sawtooth", 0.045);
+        }
+      } else {
+        this.alarmTimer = 0.1;
+      }
+    },
+
+    tone(freq, dur, type = "triangle", vol = 0.08, slideTo = null) {
+      if (!this.ctx || this.muted) return;
+      const t = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, t);
+      if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+      gain.gain.setValueAtTime(vol, t);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      osc.connect(gain).connect(this.ctx.destination);
+      osc.start(t);
+      osc.stop(t + dur + 0.02);
+    },
+
+    playPour() {
+      this.tone(240, 0.22, "triangle", 0.11, 520);
+      setTimeout(() => this.tone(520, 0.25, "sine", 0.09, 780), 90);
+      // Sizzle burst
+      if (!this.ctx || this.muted) return;
+      const t = this.ctx.currentTime;
+      const len = Math.floor(this.ctx.sampleRate * 0.45);
+      const b = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+      const d = b.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+      const src = this.ctx.createBufferSource();
+      src.buffer = b;
+      const filt = this.ctx.createBiquadFilter();
+      filt.type = "highpass";
+      filt.frequency.value = 1800;
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.11, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.45);
+      src.connect(filt).connect(g).connect(this.ctx.destination);
+      src.start(t);
+    },
+
+    playClank() {
+      this.tone(135, 0.08, "square", 0.05, 82);
+    },
+
+    playRupture() {
+      this.tone(120, 0.65, "sawtooth", 0.16, 42);
+      this.tone(320, 0.35, "square", 0.08, 90);
+    },
+  };
+
+  // Input state
+  const input = {
+    intake: false,
+    vent: false,
+    damper: false,
+    pointerId: null,
+    pointerAction: null,
+  };
+
+  // Simulation state
+  const sim = {
+    time: 0,
+    score: 0,
+    pours: 0,
+    heat: 1,
+    pressure: 50,         // 0..100 BAR
+    pressureVel: 0,       // springy pressure momentum
+    manometerLevel: 50,   // visual mercury fluid height (spring-damped)
+    manometerVel: 0,
+    targetCenter: 52,     // equilibrium band center
+    targetVel: 0,
+    targetGoal: 52,
+    targetHalfWidth: 13,  // shrinks as heat increases
+    nextTargetTimer: 4.5,
+    surgeTimer: 7.5,
+    surgeActive: 0,       // remaining seconds of furnace surge
+    surgeDir: 1,          // +1 coal flare, -1 draft chill
+    integrity: 100,       // 0..100 crucible structural integrity
+    batchCharge: 0,       // 0..100 molten batch readiness
+    lockStreak: 0,        // seconds continuously inside band
+    combo: 1,             // 1..5
+    damperEnergy: 100,    // 0..100
+    damperCooldown: false,
+    pourAnim: 0,          // 0..1 pouring liquid visual timer
+    shake: 0,
+    hitFlash: 0,
+    goodFlash: 0,
+    bannerText: "",
+    bannerColor: "#ffbf3f",
+    bannerTimer: 0,
+    lastEndReason: "CRUCIBLE RUPTURE",
+    bubbleSeed: 0,
+    inBand: false,
+    inDanger: false,
+    cracks: [],
+  };
+
+  // Particle pools
+  const sparks = [];
+  const steams = [];
+  const embers = [];
+  const popups = [];
+
+  // Conveyor belt items (ore chunks feeding left->crucible, ingots exiting crucible->right)
+  const oreItems = [];
+  const ingotItems = [];
+  for (let i = 0; i < 6; i++) {
+    oreItems.push({
+      x: i * 86 + Math.random() * 18,
+      w: 24 + Math.random() * 12,
+      h: 13 + Math.random() * 7,
+      hot: Math.random() < 0.45,
+      tilt: (Math.random() - 0.5) * 0.22,
+    });
+  }
+  for (let i = 0; i < 5; i++) {
+    ingotItems.push({
+      x: 800 + i * 102,
+      w: 38,
+      h: 14,
+      heat: Math.max(0.15, 0.9 - i * 0.18),
+    });
+  }
+  sim.beltOffset = 0;
+  sim.auxManoLevel = 50;
+  sim.auxManoVel = 0;
+
+  // Initialize ambient rising embers
+  for (let i = 0; i < 48; i++) {
+    embers.push({
+      x: Math.random() * W,
+      y: Math.random() * H,
+      r: 1 + Math.random() * 2.2,
+      vy: 16 + Math.random() * 34,
+      vx: (Math.random() - 0.5) * 14,
+      alpha: 0.15 + Math.random() * 0.5,
+      phase: Math.random() * Math.PI * 2,
+    });
+  }
+
+  function resetGame() {
+    sim.time = 0;
+    sim.score = 0;
+    sim.pours = 0;
+    sim.heat = 1;
+    sim.pressure = 50;
+    sim.pressureVel = 0;
+    sim.manometerLevel = 50;
+    sim.manometerVel = 0;
+    sim.targetCenter = 52;
+    sim.targetGoal = 52;
+    sim.targetVel = 0;
+    sim.targetHalfWidth = 13;
+    sim.nextTargetTimer = 4.2;
+    sim.surgeTimer = 8.0;
+    sim.surgeActive = 0;
+    sim.surgeDir = 1;
+    sim.integrity = 100;
+    sim.batchCharge = 22;
+    sim.lockStreak = 0;
+    sim.combo = 1;
+    sim.damperEnergy = 100;
+    sim.damperCooldown = false;
+    sim.pourAnim = 0;
+    sim.shake = 0;
+    sim.hitFlash = 0;
+    sim.goodFlash = 0;
+    sim.bannerText = "SHIFT 1 — HOLD EQUILIBRIUM";
+    sim.bannerColor = "#e5be67";
+    sim.bannerTimer = 2.4;
+    sim.cracks = [];
+    sparks.length = 0;
+    steams.length = 0;
+    popups.length = 0;
+    input.intake = false;
+    input.vent = false;
+    input.damper = false;
+  }
+
+  function startGame() {
+    audio.init();
+    audio.playClank();
+    resetGame();
+    mode = "playing";
+    titleOverlay.classList.remove("visible");
+    gameOverOverlay.classList.remove("visible");
+  }
+
+  function endGame(reason) {
+    mode = "gameover";
+    sim.lastEndReason = reason;
+    audio.playRupture();
+    sim.shake = 22;
+    sim.hitFlash = 0.85;
+
+    const final = Math.floor(sim.score);
+    if (final > bestScore) {
+      bestScore = final;
+      localStorage.setItem(STORAGE_KEY, String(bestScore));
+    }
+
+    titleBest.textContent = bestScore.toLocaleString();
+    finalScore.textContent = final.toLocaleString();
+    finalBest.textContent = bestScore.toLocaleString();
+    finalPours.textContent = String(sim.pours);
+    finalHeat.textContent = String(sim.heat);
+    failReason.textContent = reason;
+    endTitle.textContent = reason.includes("STALL") ? "MELT SOLIDIFIED" : "CRUCIBLE LOST";
+    gameOverOverlay.classList.add("visible");
+  }
+
+  function showBanner(text, color = "#ffbf3f", duration = 2.0) {
+    sim.bannerText = text;
+    sim.bannerColor = color;
+    sim.bannerTimer = duration;
+  }
+
+  function addPopup(x, y, text, color = "#ffe08a") {
+    popups.push({ x, y, text, color, life: 1.15, maxLife: 1.15 });
+  }
+
+  function spawnSpark(x, y, count = 1, speed = 160, color = "#ffae38") {
+    for (let i = 0; i < count; i++) {
+      const ang = -Math.PI * 0.85 + Math.random() * Math.PI * 0.7;
+      const spd = speed * (0.45 + Math.random() * 0.75);
+      sparks.push({
+        x,
+        y,
+        vx: Math.cos(ang) * spd + (Math.random() - 0.5) * 80,
+        vy: Math.sin(ang) * spd,
+        life: 0.35 + Math.random() * 0.5,
+        maxLife: 0.85,
+        size: 1.8 + Math.random() * 2.6,
+        color,
+      });
+    }
+  }
+
+  function spawnSteam(x, y, dirX = 0, dirY = -1, count = 1, dark = false) {
+    for (let i = 0; i < count; i++) {
+      steams.push({
+        x: x + (Math.random() - 0.5) * 14,
+        y: y + (Math.random() - 0.5) * 8,
+        vx: dirX * (70 + Math.random() * 110) + (Math.random() - 0.5) * 40,
+        vy: dirY * (65 + Math.random() * 95) + (Math.random() - 0.5) * 28,
+        r: 7 + Math.random() * 12,
+        life: 0.45 + Math.random() * 0.45,
+        maxLife: 0.9,
+        dark,
+      });
+    }
+  }
+
+  function attemptPour() {
+    if (mode !== "playing") return;
+    if (sim.batchCharge < 45) {
+      audio.playClank();
+      addPopup(635, 360, "NOT READY", "#b9ad97");
+      return;
+    }
+
+    if (sim.inBand) {
+      // Successful molten pour!
+      const isPerfect = sim.batchCharge >= 92;
+      const bonus = Math.round((isPerfect ? 420 : 220) * sim.combo * (1 + (sim.heat - 1) * 0.25));
+      sim.score += bonus;
+      sim.pours += 1;
+      sim.pourAnim = 1.0;
+      sim.goodFlash = isPerfect ? 0.5 : 0.28;
+      sim.shake = Math.max(sim.shake, isPerfect ? 9 : 5);
+      sim.integrity = Math.min(100, sim.integrity + (isPerfect ? 14 : 7));
+      sim.batchCharge = 0;
+      // Pouring vents a small amount of pressure naturally
+      sim.pressureVel -= 8;
+      audio.playPour();
+
+      spawnSpark(638, 435, isPerfect ? 26 : 14, 240, "#ffd15c");
+      spawnSteam(638, 470, 0, -1, 10, false);
+      addPopup(638, 250, isPerfect ? `PERFECT POUR +${bonus}` : `POUR +${bonus}`, isPerfect ? "#ffe066" : "#ffba3b");
+
+      // Drop a fresh glowing ingot onto the right cooling conveyor
+      ingotItems.unshift({ x: 780, w: isPerfect ? 46 : 38, h: 16, heat: 1.0 });
+      if (ingotItems.length > 9) ingotItems.pop();
+
+      // Advance Heat level every 3 pours
+      const newHeat = 1 + Math.floor(sim.pours / 3);
+      if (newHeat > sim.heat) {
+        sim.heat = newHeat;
+        sim.targetHalfWidth = Math.max(6.8, 13 - (sim.heat - 1) * 0.9);
+        showBanner(`HEAT ${sim.heat} — BAND NARROWED`, "#ff8c3a", 2.4);
+      }
+    } else {
+      // Premature/sloppy pour wastes charge and shakes seams
+      sim.batchCharge = Math.max(0, sim.batchCharge - 30);
+      sim.integrity = Math.max(0, sim.integrity - 8);
+      sim.shake = Math.max(sim.shake, 11);
+      sim.hitFlash = 0.28;
+      sim.lockStreak = 0;
+      sim.combo = 1;
+      audio.playClank();
+      spawnSpark(638, 430, 12, 190, "#ff5e3a");
+      addPopup(638, 290, "OFF-BAND TAP! -8% HULL", "#ff684d");
+      if (sim.integrity <= 0) {
+        endGame("SEAM FRACTURE");
+      }
+    }
+  }
+
+  // Build procedural industrial brick/plate background pattern once
+  function buildPatterns() {
+    const pCanvas = document.createElement("canvas");
+    pCanvas.width = 96;
+    pCanvas.height = 48;
+    const pCtx = pCanvas.getContext("2d");
+
+    pCtx.fillStyle = "#111317";
+    pCtx.fillRect(0, 0, 96, 48);
+
+    // Subtle dark refractory bricks
+    const bricks = [
+      [0, 0, 46, 22],
+      [48, 0, 46, 22],
+      [-22, 24, 46, 22],
+      [26, 24, 46, 22],
+      [74, 24, 46, 22],
+    ];
+    for (const [bx, by, bw, bh] of bricks) {
+      const shade = 20 + Math.floor(Math.random() * 10);
+      pCtx.fillStyle = `rgb(${shade}, ${shade - 1}, ${shade - 3})`;
+      pCtx.fillRect(bx, by, bw, bh);
+      pCtx.strokeStyle = "rgba(0,0,0,0.45)";
+      pCtx.strokeRect(bx + 0.5, by + 0.5, bw - 1, bh - 1);
+      pCtx.fillStyle = "rgba(255,210,160,0.025)";
+      pCtx.fillRect(bx + 1, by + 1, bw - 2, 2);
+    }
+    brickPattern = ctx.createPattern(pCanvas, "repeat");
+
+    // Subtle grain overlay
+    noiseCanvas = document.createElement("canvas");
+    noiseCanvas.width = 160;
+    noiseCanvas.height = 160;
+    const nCtx = noiseCanvas.getContext("2d");
+    const img = nCtx.createImageData(160, 160);
+    for (let i = 0; i < img.data.length; i += 4) {
+      const v = Math.random() * 255;
+      img.data[i] = v;
+      img.data[i + 1] = v;
+      img.data[i + 2] = v;
+      img.data[i + 3] = 10;
+    }
+    nCtx.putImageData(img, 0, 0);
+  }
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    canvas.width = Math.floor(vw * dpr);
+    canvas.height = Math.floor(vh * dpr);
+    canvas.style.width = `${vw}px`;
+    canvas.style.height = `${vh}px`;
+
+    // Fit 1280x720 cleanly inside viewport
+    const scaleX = vw / W;
+    const scaleY = vh / H;
+    viewScale = Math.min(scaleX, scaleY);
+    viewOffsetX = (vw - W * viewScale) * 0.5;
+    viewOffsetY = (vh - H * viewScale) * 0.5;
+  }
+
+  function screenToLogical(clientX, clientY) {
+    return {
+      x: (clientX - viewOffsetX) / viewScale,
+      y: (clientY - viewOffsetY) / viewScale,
+    };
+  }
+
+  function hitTestControl(lx, ly) {
+    for (const [key, r] of Object.entries(CONTROLS)) {
+      if (lx >= r.x && lx <= r.x + r.w && ly >= r.y && ly <= r.y + r.h) {
+        return key;
+      }
+    }
+    return null;
+  }
+
+  // Event listeners
+  window.addEventListener("resize", resize);
+
+  window.addEventListener("keydown", (e) => {
+    if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space"].includes(e.code)) {
+      e.preventDefault();
+    }
+    if (e.code === "KeyM") {
+      toggleMute();
+      return;
+    }
+    if (e.code === "KeyR") {
+      if (mode !== "title") startGame();
+      return;
+    }
+    if (mode === "title" && (e.code === "Space" || e.code === "Enter")) {
+      startGame();
+      return;
+    }
+    if (mode === "gameover" && (e.code === "Space" || e.code === "Enter")) {
+      startGame();
+      return;
+    }
+    if (mode !== "playing") return;
+
+    audio.init();
+    if (e.code === "KeyW" || e.code === "ArrowUp") input.intake = true;
+    if (e.code === "KeyS" || e.code === "ArrowDown") input.vent = true;
+    if (e.code === "KeyA" || e.code === "KeyD" || e.code === "ArrowLeft" || e.code === "ArrowRight") {
+      input.damper = true;
+    }
+    if (e.code === "Space" && !e.repeat) {
+      attemptPour();
+    }
+  });
+
+  window.addEventListener("keyup", (e) => {
+    if (e.code === "KeyW" || e.code === "ArrowUp") input.intake = false;
+    if (e.code === "KeyS" || e.code === "ArrowDown") input.vent = false;
+    if (e.code === "KeyA" || e.code === "KeyD" || e.code === "ArrowLeft" || e.code === "ArrowRight") {
+      input.damper = false;
+    }
+  });
+
+  canvas.addEventListener("pointerdown", (e) => {
+    if (mode !== "playing") return;
+    audio.init();
+    const { x, y } = screenToLogical(e.clientX, e.clientY);
+    const hit = hitTestControl(x, y);
+    if (!hit) return;
+    canvas.setPointerCapture(e.pointerId);
+    input.pointerId = e.pointerId;
+    input.pointerAction = hit;
+
+    if (hit === "intake") {
+      input.intake = true;
+      audio.playClank();
+    } else if (hit === "vent") {
+      input.vent = true;
+      audio.playClank();
+    } else if (hit === "damper") {
+      input.damper = true;
+      audio.playClank();
+    } else if (hit === "pour") {
+      attemptPour();
+    }
+  });
+
+  function clearPointer() {
+    if (input.pointerAction === "intake") input.intake = false;
+    if (input.pointerAction === "vent") input.vent = false;
+    if (input.pointerAction === "damper") input.damper = false;
+    input.pointerId = null;
+    input.pointerAction = null;
+  }
+
+  canvas.addEventListener("pointerup", clearPointer);
+  canvas.addEventListener("pointercancel", clearPointer);
+
+  startBtn.addEventListener("click", startGame);
+  retryBtn.addEventListener("click", startGame);
+  restartBtn.addEventListener("click", () => {
+    startGame();
+  });
+
+  function toggleMute() {
+    audio.muted = !audio.muted;
+    muteBtn.textContent = audio.muted ? "SFX: OFF" : "SFX: ON";
+  }
+  muteBtn.addEventListener("click", toggleMute);
+
+  // Simulation update
+  function update(dt) {
+    sim.time += dt;
+    sim.bubbleSeed += dt;
+
+    // Move conveyor belts & items continuously
+    const beltSpeed = mode === "playing" ? 44 + (input.intake ? 28 : 0) + (sim.heat - 1) * 6 : 28;
+    sim.beltOffset = (sim.beltOffset + beltSpeed * dt) % 36;
+    for (const ore of oreItems) {
+      ore.x += beltSpeed * dt;
+      if (ore.x > 498) {
+        ore.x = -36;
+        ore.hot = Math.random() < 0.55;
+      }
+    }
+    for (let i = ingotItems.length - 1; i >= 0; i--) {
+      const ing = ingotItems[i];
+      ing.x += (beltSpeed * 0.85) * dt;
+      ing.heat = Math.max(0.08, ing.heat - dt * 0.085);
+      if (ing.x > W + 60) {
+        ingotItems.splice(i, 1);
+      }
+    }
+    if (ingotItems.length < 4 && (ingotItems.length === 0 || ingotItems[0].x > 890)) {
+      ingotItems.unshift({ x: 782, w: 38, h: 14, heat: 0.72 });
+    }
+
+    // Auxiliary intake differential U-tube level
+    const auxTarget = Math.max(
+      8,
+      Math.min(92, sim.pressure * 0.78 + (input.intake ? 16 : 0) - (input.vent ? 14 : 0) + Math.sin(sim.time * 3.1) * 5)
+    );
+    sim.auxManoVel += (auxTarget - sim.auxManoLevel) * 52 * dt;
+    sim.auxManoVel *= Math.pow(0.06, dt);
+    sim.auxManoLevel += sim.auxManoVel * dt;
+
+    // Ambient embers always drift
+    for (const em of embers) {
+      em.y -= em.vy * dt;
+      em.x += (em.vx + Math.sin(sim.time * 1.3 + em.phase) * 14) * dt;
+      if (em.y < -10) {
+        em.y = H + 10;
+        em.x = Math.random() * W;
+      }
+      if (em.x < -10) em.x = W + 10;
+      if (em.x > W + 10) em.x = -10;
+    }
+
+    // Update particles
+    for (let i = sparks.length - 1; i >= 0; i--) {
+      const s = sparks[i];
+      s.life -= dt;
+      s.x += s.vx * dt;
+      s.y += s.vy * dt;
+      s.vy += 380 * dt;
+      if (s.life <= 0) sparks.splice(i, 1);
+    }
+
+    for (let i = steams.length - 1; i >= 0; i--) {
+      const st = steams[i];
+      st.life -= dt;
+      st.x += st.vx * dt;
+      st.y += st.vy * dt;
+      st.r += 24 * dt;
+      st.vx *= 0.96;
+      if (st.life <= 0) steams.splice(i, 1);
+    }
+
+    for (let i = popups.length - 1; i >= 0; i--) {
+      const p = popups[i];
+      p.life -= dt;
+      p.y -= 36 * dt;
+      if (p.life <= 0) popups.splice(i, 1);
+    }
+
+    // Decay visual effects
+    sim.shake = Math.max(0, sim.shake - dt * 28);
+    sim.hitFlash = Math.max(0, sim.hitFlash - dt * 1.8);
+    sim.goodFlash = Math.max(0, sim.goodFlash - dt * 1.6);
+    sim.pourAnim = Math.max(0, sim.pourAnim - dt * 1.15);
+    if (sim.bannerTimer > 0) sim.bannerTimer -= dt;
+
+    if (mode === "title") {
+      // Gentle living furnace idle animation on title screen
+      sim.pressure = 50 + Math.sin(sim.time * 0.9) * 14 + Math.sin(sim.time * 2.1) * 3;
+      const diff = sim.pressure - sim.manometerLevel;
+      sim.manometerVel += diff * 36 * dt;
+      sim.manometerVel *= 0.88;
+      sim.manometerLevel += sim.manometerVel * dt;
+      audio.updateAmbient(dt, sim.pressure, false, false, false);
+      return;
+    }
+
+    if (mode === "gameover") {
+      audio.updateAmbient(dt, 0, false, false, false);
+      return;
+    }
+
+    // --- Playing simulation ---
+    // Damper energy management
+    let damperActive = false;
+    if (input.damper && !sim.damperCooldown && sim.damperEnergy > 0) {
+      damperActive = true;
+      sim.damperEnergy = Math.max(0, sim.damperEnergy - 36 * dt);
+      if (sim.damperEnergy <= 0) sim.damperCooldown = true;
+    } else {
+      sim.damperEnergy = Math.min(100, sim.damperEnergy + 20 * dt);
+      if (sim.damperCooldown && sim.damperEnergy >= 30) sim.damperCooldown = false;
+    }
+
+    const volMult = damperActive ? 0.32 : 1.0;
+    const heatFactor = 1 + (sim.heat - 1) * 0.16;
+
+    // Target band drifting
+    sim.nextTargetTimer -= dt;
+    if (sim.nextTargetTimer <= 0) {
+      sim.nextTargetTimer = Math.max(2.6, 5.2 - (sim.heat - 1) * 0.35);
+      sim.targetGoal = 24 + Math.random() * 54;
+    }
+    const targetDiff = sim.targetGoal - sim.targetCenter;
+    sim.targetCenter += targetDiff * Math.min(1, dt * (0.75 + sim.heat * 0.12));
+
+    // Surge events
+    sim.surgeTimer -= dt;
+    if (sim.surgeTimer <= 0 && sim.surgeActive <= 0) {
+      sim.surgeActive = 2.6 + Math.min(2.0, sim.heat * 0.25);
+      sim.surgeDir = Math.random() < 0.62 ? 1 : -1;
+      sim.surgeTimer = Math.max(5.0, 9.5 - sim.heat * 0.5);
+      showBanner(
+        sim.surgeDir > 0 ? "COAL SURGE — VENT EXCESS!" : "COLD DRAFT — STOKE HARD!",
+        sim.surgeDir > 0 ? "#ff6835" : "#59b8ff",
+        2.1
+      );
+      audio.tone(sim.surgeDir > 0 ? 440 : 185, 0.22, "sawtooth", 0.06);
+    }
+    if (sim.surgeActive > 0) {
+      sim.surgeActive = Math.max(0, sim.surgeActive - dt);
+    }
+
+    // Natural furnace pressure acceleration
+    let accel = 0;
+    // Slight intrinsic drift wave + random coal flicker
+    const driftWave =
+      Math.sin(sim.time * (0.95 + sim.heat * 0.14)) * 12 * heatFactor +
+      Math.sin(sim.time * 2.45 + 1.3) * 6.5 * heatFactor;
+    accel += driftWave * volMult;
+
+    // Slight thermal bias upward as furnace warms
+    accel += 2.8 * volMult;
+
+    // Surge push
+    if (sim.surgeActive > 0) {
+      accel += sim.surgeDir * (22 + sim.heat * 2.6) * volMult;
+    }
+
+    // Player controls (crisp, responsive)
+    if (input.intake) {
+      accel += 54;
+      if (Math.random() < 0.45) spawnSpark(260, 415, 1, 130, "#ff9d2e");
+    }
+    if (input.vent) {
+      accel -= 58;
+      if (Math.random() < 0.6) spawnSteam(915, 148, 0.4, -1, 1, false);
+    }
+
+    // Integrate pressure velocity with tactile damping
+    sim.pressureVel += accel * dt;
+    sim.pressureVel *= Math.pow(damperActive ? 0.14 : 0.28, dt);
+    sim.pressure += sim.pressureVel * dt;
+
+    // Hard walls with minor bounce
+    if (sim.pressure > 100) {
+      sim.pressure = 100;
+      sim.pressureVel = -Math.abs(sim.pressureVel) * 0.25;
+      sim.shake = Math.max(sim.shake, 4);
+    } else if (sim.pressure < 0) {
+      sim.pressure = 0;
+      sim.pressureVel = Math.abs(sim.pressureVel) * 0.25;
+      sim.shake = Math.max(sim.shake, 3);
+    }
+
+    // Spring-damped glass manometer mercury column
+    const mDiff = sim.pressure - sim.manometerLevel;
+    sim.manometerVel += mDiff * 68 * dt;
+    sim.manometerVel *= Math.pow(0.035, dt);
+    sim.manometerLevel += sim.manometerVel * dt;
+
+    // Check band & danger states
+    const dist = Math.abs(sim.pressure - sim.targetCenter);
+    sim.inBand = dist <= sim.targetHalfWidth;
+    sim.inDanger = sim.pressure >= 86 || sim.pressure <= 13;
+
+    if (sim.inBand) {
+      sim.lockStreak += dt;
+      sim.combo = Math.min(5, 1 + Math.floor(sim.lockStreak / 2.2));
+      sim.score += (26 + sim.heat * 8) * sim.combo * dt;
+      sim.batchCharge = Math.min(100, sim.batchCharge + (20 + sim.heat * 1.4) * dt);
+      if (Math.random() < 0.14) spawnSpark(638 + (Math.random() - 0.5) * 90, 310, 1, 80, "#ffcf54");
+    } else {
+      sim.lockStreak = Math.max(0, sim.lockStreak - dt * 1.8);
+      if (sim.lockStreak <= 0.1) sim.combo = 1;
+      sim.batchCharge = Math.min(100, sim.batchCharge + 3.2 * dt);
+    }
+
+    // Structural damage in extreme zones
+    if (sim.inDanger) {
+      const severity = sim.pressure >= 93 || sim.pressure <= 6 ? 19 : 10.5;
+      sim.integrity = Math.max(0, sim.integrity - severity * dt);
+      sim.shake = Math.max(sim.shake, sim.pressure >= 86 ? 4.5 : 2.8);
+      if (Math.random() < 0.35) {
+        spawnSpark(638 + (Math.random() - 0.5) * 140, 340 + (Math.random() - 0.5) * 90, 1, 180, "#ff5c33");
+      }
+      if (sim.pressure >= 86 && Math.random() < 0.5) {
+        spawnSteam(1062, 118, 0.2, -1, 1, true);
+      }
+      if (sim.integrity < 65 && sim.cracks.length < 4 && Math.random() < 0.04) {
+        sim.cracks.push({
+          x: 540 + Math.random() * 190,
+          y: 265 + Math.random() * 150,
+          ang: Math.random() * Math.PI * 2,
+          len: 18 + Math.random() * 28,
+        });
+      }
+      if (sim.integrity <= 0) {
+        endGame(sim.pressure >= 86 ? "OVERPRESSURE RUPTURE" : "THERMAL STALL");
+      }
+    } else if (sim.inBand) {
+      // Tiny stabilization regen while locked
+      sim.integrity = Math.min(100, sim.integrity + 1.8 * dt);
+    }
+
+    // Continuous molten sparks from hearth
+    if (Math.random() < 0.18 + (sim.pressure / 100) * 0.25) {
+      spawnSpark(638 + (Math.random() - 0.5) * 130, 488, 1, 120, "#ff8b26");
+    }
+
+    audio.updateAmbient(dt, sim.pressure, input.intake, input.vent, sim.inDanger);
+  }
+
+  // --- Rendering ---
+  function render() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const vw = canvas.width / dpr;
+    const vh = canvas.height / dpr;
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    // Outer soot backdrop
+    ctx.fillStyle = "#060709";
+    ctx.fillRect(0, 0, vw, vh);
+
+    // Transform into logical 1280x720 space
+    const shakeX = sim.shake > 0 ? (Math.random() - 0.5) * sim.shake * 1.4 : 0;
+    const shakeY = sim.shake > 0 ? (Math.random() - 0.5) * sim.shake * 1.4 : 0;
+    ctx.translate(viewOffsetX + shakeX * viewScale, viewOffsetY + shakeY * viewScale);
+    ctx.scale(viewScale, viewScale);
+
+    // Clip to stage
+    ctx.beginPath();
+    ctx.rect(0, 0, W, H);
+    ctx.clip();
+
+    drawFoundryBackground();
+    drawMoltenTanks();
+    drawPipesAndManifold();
+    drawConveyorBelts();
+    drawLeftGaugePanel();
+    drawAuxManometer();
+    drawCrucibleFurnace();
+    drawManometerUTube();
+    drawDiegeticControls();
+    drawParticles();
+    drawTopHUD();
+    drawBannerAndPopups();
+    drawVignetteAndFlashes();
+
+    ctx.restore();
+  }
+
+  function drawFoundryBackground() {
+    // Refractory brick wall
+    if (brickPattern) {
+      ctx.fillStyle = brickPattern;
+      ctx.fillRect(0, 0, W, H);
+    } else {
+      ctx.fillStyle = "#13161b";
+      ctx.fillRect(0, 0, W, H);
+    }
+
+    // Warm furnace bounce light behind center crucible
+    const pNorm = sim.pressure / 100;
+    const flicker = 0.92 + Math.sin(sim.time * 13) * 0.05 + Math.cos(sim.time * 7.3) * 0.03;
+    const glow = ctx.createRadialGradient(638, 430, 30, 638, 390, 560);
+    glow.addColorStop(0, `rgba(255, ${Math.round(115 + pNorm * 25)}, 28, ${(0.28 + pNorm * 0.16) * flicker})`);
+    glow.addColorStop(0.45, `rgba(175, 58, 18, ${(0.12 + pNorm * 0.06) * flicker})`);
+    glow.addColorStop(1, "rgba(6, 7, 10, 0)");
+    ctx.fillStyle = glow;
+    ctx.fillRect(0, 0, W, H);
+
+    // Structural vertical steel pilasters
+    const columns = [48, 390, 888, 1200];
+    for (const cx of columns) {
+      const grad = ctx.createLinearGradient(cx, 0, cx + 34, 0);
+      grad.addColorStop(0, "#101317");
+      grad.addColorStop(0.45, "#262c35");
+      grad.addColorStop(1, "#0e1014");
+      ctx.fillStyle = grad;
+      ctx.fillRect(cx, 0, 34, H);
+      ctx.fillStyle = "#3a404a";
+      for (let ry = 40; ry < H; ry += 72) {
+        ctx.beginPath();
+        ctx.arc(cx + 10, ry, 2.4, 0, Math.PI * 2);
+        ctx.arc(cx + 24, ry, 2.4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Overhead gantry I-beam
+    const beamGrad = ctx.createLinearGradient(0, 0, 0, 64);
+    beamGrad.addColorStop(0, "#2b3038");
+    beamGrad.addColorStop(0.5, "#191c22");
+    beamGrad.addColorStop(1, "#0d0f13");
+    ctx.fillStyle = beamGrad;
+    ctx.fillRect(0, 0, W, 62);
+    ctx.fillStyle = "rgba(210, 170, 95, 0.18)";
+    ctx.fillRect(0, 61, W, 2);
+
+    // Heavy iron floor deck
+    const floorGrad = ctx.createLinearGradient(0, 520, 0, H);
+    floorGrad.addColorStop(0, "#1f2329");
+    floorGrad.addColorStop(0.12, "#14171c");
+    floorGrad.addColorStop(1, "#090a0d");
+    ctx.fillStyle = floorGrad;
+    ctx.fillRect(0, 522, W, H - 522);
+    ctx.fillStyle = "rgba(255, 165, 80, 0.14)";
+    ctx.fillRect(0, 522, W, 2);
+
+    // Background rising embers
+    for (const em of embers) {
+      ctx.fillStyle = `rgba(255, 145, 50, ${em.alpha * (0.65 + pNorm * 0.5)})`;
+      ctx.beginPath();
+      ctx.arc(em.x, em.y, em.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Subtle hanging chains flanking crucible
+    drawChain(510, 62, 232);
+    drawChain(766, 62, 232);
+
+    // Grain texture overlay
+    if (noiseCanvas) {
+      const pat = ctx.createPattern(noiseCanvas, "repeat");
+      if (pat) {
+        ctx.fillStyle = pat;
+        ctx.fillRect(0, 0, W, H);
+      }
+    }
+  }
+
+  function drawChain(x, yStart, yEnd) {
+    ctx.strokeStyle = "#3c4149";
+    ctx.lineWidth = 4;
+    for (let y = yStart; y < yEnd; y += 18) {
+      ctx.beginPath();
+      ctx.ellipse(x, y + 8, 5, 8, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+
+  function drawPipe(x1, y1, x2, y2, thickness = 24, brassFlanges = true) {
+    ctx.save();
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.strokeStyle = "#0e1014";
+    ctx.lineWidth = thickness + 6;
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+
+    const horiz = Math.abs(x2 - x1) >= Math.abs(y2 - y1);
+    const grad = horiz
+      ? ctx.createLinearGradient(0, y1 - thickness / 2, 0, y1 + thickness / 2)
+      : ctx.createLinearGradient(x1 - thickness / 2, 0, x1 + thickness / 2, 0);
+    grad.addColorStop(0, "#232830");
+    grad.addColorStop(0.32, "#4f5661");
+    grad.addColorStop(0.62, "#2a2f37");
+    grad.addColorStop(1, "#12151a");
+
+    ctx.strokeStyle = grad;
+    ctx.lineWidth = thickness;
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+
+    if (brassFlanges) {
+      ctx.fillStyle = "#9d7933";
+      ctx.strokeStyle = "#2b210e";
+      ctx.lineWidth = 1.5;
+      for (const [fx, fy] of [[x1, y1], [x2, y2]]) {
+        if (horiz) {
+          ctx.fillRect(fx - 5, fy - thickness * 0.7, 10, thickness * 1.4);
+          ctx.strokeRect(fx - 5, fy - thickness * 0.7, 10, thickness * 1.4);
+        } else {
+          ctx.fillRect(fx - thickness * 0.7, fy - 5, thickness * 1.4, 10);
+          ctx.strokeRect(fx - thickness * 0.7, fy - 5, thickness * 1.4, 10);
+        }
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawMoltenTanks() {
+    // Background catwalk truss spanning behind the furnace
+    ctx.fillStyle = "#16191f";
+    ctx.fillRect(0, 382, W, 10);
+    ctx.strokeStyle = "rgba(197, 155, 67, 0.25)";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(0, 360);
+    ctx.lineTo(W, 360);
+    ctx.stroke();
+    for (let rx = 20; rx < W; rx += 56) {
+      ctx.beginPath();
+      ctx.moveTo(rx, 360);
+      ctx.lineTo(rx, 382);
+      ctx.stroke();
+    }
+
+    // Large industrial holding tanks with glowing molten sight-windows
+    drawSingleTank(12, 126, 92, 306, 0.68 + Math.sin(sim.time * 0.7) * 0.05, "VAT-01");
+    drawSingleTank(406, 148, 84, 260, 0.56 + Math.cos(sim.time * 0.9) * 0.06, "SLAG-A");
+    drawSingleTank(800, 154, 88, 254, 0.72 + Math.sin(sim.time * 0.8 + 1.4) * 0.05, "HOLD-B");
+    drawSingleTank(1206, 134, 66, 294, 0.62 + Math.cos(sim.time * 0.65 + 0.8) * 0.05, "VAT-02");
+  }
+
+  function drawSingleTank(x, y, w, h, fillFrac, label) {
+    ctx.save();
+    // Tank outer glow
+    const tg = ctx.createRadialGradient(x + w / 2, y + h * 0.6, 10, x + w / 2, y + h * 0.6, w * 1.25);
+    tg.addColorStop(0, "rgba(255, 112, 24, 0.16)");
+    tg.addColorStop(1, "rgba(0, 0, 0, 0)");
+    ctx.fillStyle = tg;
+    ctx.fillRect(x - 36, y - 16, w + 72, h + 40);
+
+    // Cylindrical steel tank body
+    const bodyGrad = ctx.createLinearGradient(x, 0, x + w, 0);
+    bodyGrad.addColorStop(0, "#121519");
+    bodyGrad.addColorStop(0.28, "#2f3540");
+    bodyGrad.addColorStop(0.58, "#1f242c");
+    bodyGrad.addColorStop(1, "#0d0f13");
+    ctx.fillStyle = bodyGrad;
+    roundRect(ctx, x, y, w, h, 18);
+    ctx.fill();
+    ctx.strokeStyle = "#414752";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // Domed top cap highlight
+    ctx.fillStyle = "#292e37";
+    ctx.beginPath();
+    ctx.ellipse(x + w / 2, y + 10, w / 2 - 2, 10, 0, Math.PI, 0);
+    ctx.fill();
+
+    // Horizontal iron weld bands with rivets
+    for (const frac of [0.22, 0.5, 0.78]) {
+      const by = y + h * frac;
+      ctx.fillStyle = "#181b21";
+      ctx.fillRect(x - 2, by, w + 4, 7);
+      ctx.fillStyle = "#7b622c";
+      ctx.fillRect(x, by + 2, w, 2);
+    }
+
+    // Recessed glowing molten sight glass strip
+    const sw = Math.max(18, Math.round(w * 0.28));
+    const sx = x + (w - sw) / 2;
+    const sy = y + 32;
+    const sh = h - 76;
+    ctx.save();
+    roundRect(ctx, sx, sy, sw, sh, 6);
+    ctx.clip();
+    ctx.fillStyle = "#160a06";
+    ctx.fillRect(sx, sy, sw, sh);
+
+    const fluidTop = sy + sh * (1 - Math.max(0.18, Math.min(0.92, fillFrac)));
+    const fg = ctx.createLinearGradient(0, fluidTop, 0, sy + sh);
+    fg.addColorStop(0, "#fff0a8");
+    fg.addColorStop(0.22, "#ffae2b");
+    fg.addColorStop(0.75, "#c93b0e");
+    fg.addColorStop(1, "#5c1404");
+    ctx.fillStyle = fg;
+    ctx.fillRect(sx, fluidTop, sw, sy + sh - fluidTop);
+
+    // Subtle rising bubble shimmer
+    const bubY = sy + sh - ((sim.time * 28 + x) % Math.max(20, sy + sh - fluidTop));
+    ctx.fillStyle = "rgba(255, 240, 170, 0.45)";
+    ctx.beginPath();
+    ctx.arc(sx + sw * 0.5 + Math.sin(sim.time * 4 + x) * 3, bubY, 2.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    ctx.strokeStyle = "#8a6d30";
+    ctx.lineWidth = 1.6;
+    roundRect(ctx, sx, sy, sw, sh, 6);
+    ctx.stroke();
+
+    // Stenciled tank label plate
+    ctx.fillStyle = "rgba(12, 14, 18, 0.85)";
+    ctx.fillRect(x + w / 2 - 26, y + h - 30, 52, 16);
+    ctx.fillStyle = "#b59a62";
+    ctx.font = "700 9px ui-monospace, Consolas, monospace";
+    ctx.textAlign = "center";
+    ctx.fillText(label, x + w / 2, y + h - 19);
+
+    ctx.restore();
+  }
+
+  function drawValveWheel(cx, cy, r, angle = 0, color = "#9c7631") {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(angle);
+    ctx.strokeStyle = "#161108";
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+    ctx.stroke();
+
+    for (let i = 0; i < 4; i++) {
+      const a = (i * Math.PI) / 2;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+      ctx.stroke();
+    }
+    ctx.fillStyle = "#e0b860";
+    ctx.beginPath();
+    ctx.arc(0, 0, 4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawPipesAndManifold() {
+    // Overhead factory steam & molten header lines
+    drawPipe(0, 88, W, 88, 18, false);
+    drawPipe(86, 114, 445, 114, 14, true);
+    drawPipe(846, 114, 1226, 114, 14, true);
+
+    // Tank vertical risers & feeds
+    drawPipe(58, 88, 58, 128, 14, true);
+    drawPipe(448, 114, 448, 152, 14, true);
+    drawPipe(844, 114, 844, 158, 14, true);
+    drawPipe(1239, 88, 1239, 138, 14, true);
+
+    // Lower return slag line connecting outer tanks beneath conveyors
+    drawPipe(58, 430, 58, 464, 16, true);
+    drawPipe(1239, 426, 1239, 464, 16, true);
+
+    // Intake pipe from left blower to crucible
+    drawPipe(104, 430, 505, 430, 26);
+    drawPipe(260, 430, 260, 545, 22);
+
+    // Overhead pressure manifold from crucible to manometer & relief stack
+    drawPipe(638, 178, 638, 130, 22);
+    drawPipe(638, 130, 1018, 130, 22);
+    drawPipe(915, 130, 915, 165, 20, false);
+
+    // Pipe linking crucible left wall to analog dial & aux manometer
+    drawPipe(268, 265, 505, 265, 18);
+
+    // Relief vent chimney on top of manometer side
+    drawPipe(915, 86, 915, 135, 24);
+    ctx.fillStyle = "#9c7834";
+    ctx.fillRect(896, 80, 38, 12);
+
+    // Industrial valve handwheels mounted on key joints
+    drawValveWheel(445, 114, 14, sim.time * (input.intake ? 4.5 : 0.2), "#b85c34");
+    drawValveWheel(915, 130, 15, -sim.time * (input.vent ? 5.2 : 0.15), "#c59b43");
+    drawValveWheel(148, 430, 13, sim.time * (input.intake ? 5.5 : 0.0), "#c59b43");
+
+    // Glow seam on intake pipe when stoking
+    if (input.intake && mode === "playing") {
+      ctx.strokeStyle = "rgba(255, 136, 36, 0.55)";
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(270, 430);
+      ctx.lineTo(498, 430);
+      ctx.stroke();
+    }
+  }
+
+  function drawConveyorBelts() {
+    // Left ore-feed conveyor carrying coal/ore chunks to crucible
+    drawSingleConveyor(0, 476, 510, 26, true);
+    for (const ore of oreItems) {
+      if (ore.x < -30 || ore.x > 505) continue;
+      ctx.save();
+      ctx.translate(ore.x + ore.w / 2, 476 - ore.h / 2 + 2);
+      ctx.rotate(ore.tilt);
+      ctx.fillStyle = ore.hot ? "#3a1f16" : "#242830";
+      ctx.strokeStyle = ore.hot ? "#ff7d26" : "#4d535e";
+      ctx.lineWidth = 1.6;
+      roundRect(ctx, -ore.w / 2, -ore.h / 2, ore.w, ore.h, 4);
+      ctx.fill();
+      ctx.stroke();
+      if (ore.hot) {
+        ctx.fillStyle = "rgba(255, 160, 48, 0.65)";
+        ctx.fillRect(-ore.w * 0.28, -ore.h * 0.2, ore.w * 0.56, 3);
+      }
+      ctx.restore();
+    }
+
+    // Right cast-ingot conveyor carrying hot molten ingots away
+    drawSingleConveyor(768, 476, W - 768, 26, false);
+    for (const ing of ingotItems) {
+      ctx.save();
+      const ix = ing.x;
+      const iy = 476 - ing.h + 1;
+      // Glow halo for fresh hot ingots
+      if (ing.heat > 0.2) {
+        ctx.fillStyle = `rgba(255, 120, 25, ${ing.heat * 0.28})`;
+        ctx.fillRect(ix - 8, iy - 6, ing.w + 16, ing.h + 10);
+      }
+      // Trapezoidal ingot body
+      ctx.beginPath();
+      ctx.moveTo(ix + 4, iy);
+      ctx.lineTo(ix + ing.w - 4, iy);
+      ctx.lineTo(ix + ing.w, iy + ing.h);
+      ctx.lineTo(ix, iy + ing.h);
+      ctx.closePath();
+      const g = ctx.createLinearGradient(0, iy, 0, iy + ing.h);
+      g.addColorStop(0, ing.heat > 0.5 ? "#ffcf54" : "#6c5d4e");
+      g.addColorStop(0.55, ing.heat > 0.25 ? "#d95018" : "#3a3f47");
+      g.addColorStop(1, "#1e2228");
+      ctx.fillStyle = g;
+      ctx.fill();
+      ctx.strokeStyle = ing.heat > 0.4 ? "#ff9f38" : "#565d68";
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  function drawSingleConveyor(x, y, w, h, leftToRight) {
+    ctx.save();
+    // Steel frame legs down to floor deck
+    ctx.fillStyle = "#171a20";
+    for (let lx = x + 36; lx < x + w - 20; lx += 130) {
+      ctx.fillRect(lx, y + h - 2, 10, 522 - (y + h - 2));
+      ctx.fillStyle = "#2b303a";
+      ctx.fillRect(lx + 2, y + h - 2, 3, 522 - (y + h - 2));
+      ctx.fillStyle = "#171a20";
+    }
+
+    // Conveyor belt body
+    ctx.fillStyle = "#12151a";
+    roundRect(ctx, x, y, w, h, 8);
+    ctx.fill();
+    ctx.strokeStyle = "#4d525c";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // Moving belt cleats / slats
+    ctx.save();
+    roundRect(ctx, x + 2, y + 1, w - 4, 8, 3);
+    ctx.clip();
+    const offset = leftToRight ? sim.beltOffset : sim.beltOffset;
+    ctx.fillStyle = "#2b3038";
+    for (let sx = x - 36 + offset; sx < x + w + 36; sx += 36) {
+      ctx.fillRect(sx, y + 1, 14, 7);
+    }
+    ctx.restore();
+
+    // Spinning steel & brass rollers inside conveyor rail
+    for (let rx = x + 18; rx < x + w - 12; rx += 38) {
+      ctx.fillStyle = "#2c323b";
+      ctx.beginPath();
+      ctx.arc(rx, y + h * 0.62, 6.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "#9c7834";
+      ctx.beginPath();
+      ctx.arc(rx, y + h * 0.62, 2.5, 0, Math.PI * 2);
+      ctx.fill();
+      // Tiny rotating spoke hint
+      const sa = sim.time * 4.2 * (leftToRight ? 1 : 0.85);
+      ctx.strokeStyle = "#d9b45b";
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(rx, y + h * 0.62);
+      ctx.lineTo(rx + Math.cos(sa) * 5, y + h * 0.62 + Math.sin(sa) * 5);
+      ctx.stroke();
+    }
+
+    // Side guard trim
+    ctx.fillStyle = "rgba(197, 155, 67, 0.35)";
+    ctx.fillRect(x, y + h - 4, w, 2);
+    ctx.restore();
+  }
+
+  function drawAuxManometer() {
+    // Secondary U-tube manometer mounted beside the left analog dial
+    const px = 320;
+    const py = 158;
+    const pw = 76;
+    const ph = 216;
+
+    ctx.fillStyle = "#171b22";
+    ctx.strokeStyle = "#6c5529";
+    ctx.lineWidth = 2.2;
+    roundRect(ctx, px, py, pw, ph, 8);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = "#c59b43";
+    ctx.font = "700 8px 'Segoe UI', sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("AUX ΔP", px + pw / 2, py + 16);
+
+    const tubeTop = py + 28;
+    const tubeBot = py + ph - 26;
+    const tubeH = tubeBot - tubeTop;
+    const lx = px + 24;
+    const rx = px + 56;
+    const tw = 14;
+
+    const uPath = () => {
+      ctx.beginPath();
+      ctx.moveTo(lx, tubeTop);
+      ctx.lineTo(lx, tubeBot - 8);
+      ctx.arc((lx + rx) / 2, tubeBot - 8, (rx - lx) / 2, Math.PI, 0, true);
+      ctx.lineTo(rx, tubeTop);
+    };
+
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.strokeStyle = "#0b0d10";
+    ctx.lineWidth = tw + 4;
+    uPath();
+    ctx.stroke();
+    ctx.strokeStyle = "#1e232c";
+    ctx.lineWidth = tw;
+    uPath();
+    ctx.stroke();
+
+    const rFrac = Math.max(0.08, Math.min(0.92, sim.auxManoLevel / 100));
+    const lFrac = 1 - rFrac;
+    const rY = tubeTop + tubeH * (1 - rFrac);
+    const lY = tubeTop + tubeH * (1 - lFrac);
+
+    ctx.strokeStyle = "#ff8b26";
+    ctx.lineWidth = tw - 5;
+    ctx.beginPath();
+    ctx.moveTo(lx, lY);
+    ctx.lineTo(lx, tubeBot - 8);
+    ctx.arc((lx + rx) / 2, tubeBot - 8, (rx - lx) / 2, Math.PI, 0, true);
+    ctx.lineTo(rx, rY);
+    ctx.stroke();
+
+    ctx.fillStyle = "#ffe9a8";
+    ctx.beginPath();
+    ctx.ellipse(lx, lY, tw * 0.32, 2.5, 0, 0, Math.PI * 2);
+    ctx.ellipse(rx, rY, tw * 0.32, 2.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Small etched ticks
+    ctx.strokeStyle = "rgba(210, 195, 165, 0.45)";
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= 4; i++) {
+      const ty = tubeTop + (i / 4) * tubeH;
+      ctx.beginPath();
+      ctx.moveTo(rx + 8, ty);
+      ctx.lineTo(rx + 13, ty);
+      ctx.stroke();
+    }
+
+    // Glass glare line
+    ctx.strokeStyle = "rgba(255,255,255,0.22)";
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(lx - 3, tubeTop + 4);
+    ctx.lineTo(lx - 3, tubeBot - 10);
+    ctx.moveTo(rx - 3, tubeTop + 4);
+    ctx.lineTo(rx - 3, tubeBot - 10);
+    ctx.stroke();
+  }
+
+  function drawLeftGaugePanel() {
+    const cx = 212;
+    const cy = 265;
+    const r = 84;
+
+    // Iron backing plate
+    ctx.fillStyle = "#191d24";
+    ctx.strokeStyle = "#6c5529";
+    ctx.lineWidth = 3;
+    roundRect(ctx, cx - 102, cy - 114, 204, 228, 12);
+    ctx.fill();
+    ctx.stroke();
+
+    // Brass bezel
+    const bezel = ctx.createRadialGradient(cx - 25, cy - 30, r * 0.65, cx, cy, r + 14);
+    bezel.addColorStop(0, "#e1b963");
+    bezel.addColorStop(0.55, "#8d6a27");
+    bezel.addColorStop(1, "#3b2c11");
+    ctx.fillStyle = bezel;
+    ctx.beginPath();
+    ctx.arc(cx, cy, r + 12, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Dial face
+    ctx.fillStyle = "#101216";
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Arc scale: 135° to 405° (270° sweep)
+    const startA = Math.PI * 0.75;
+    const sweep = Math.PI * 1.5;
+
+    // Danger red arc (0..13 and 86..100)
+    ctx.lineWidth = 11;
+    ctx.strokeStyle = "rgba(95, 168, 224, 0.55)";
+    ctx.beginPath();
+    ctx.arc(cx, cy, r - 18, startA, startA + sweep * 0.13);
+    ctx.stroke();
+
+    ctx.strokeStyle = "rgba(226, 67, 46, 0.85)";
+    ctx.beginPath();
+    ctx.arc(cx, cy, r - 18, startA + sweep * 0.86, startA + sweep);
+    ctx.stroke();
+
+    // Target equilibrium arc
+    const tLow = Math.max(0, sim.targetCenter - sim.targetHalfWidth) / 100;
+    const tHigh = Math.min(100, sim.targetCenter + sim.targetHalfWidth) / 100;
+    ctx.strokeStyle = sim.inBand ? "#ffe066" : "rgba(197, 155, 67, 0.75)";
+    ctx.beginPath();
+    ctx.arc(cx, cy, r - 18, startA + sweep * tLow, startA + sweep * tHigh);
+    ctx.stroke();
+
+    // Graduation ticks
+    for (let i = 0; i <= 10; i++) {
+      const a = startA + (i / 10) * sweep;
+      const inner = r - (i % 2 === 0 ? 32 : 24);
+      ctx.strokeStyle = i >= 9 ? "#ff684a" : "#d8cfb9";
+      ctx.lineWidth = i % 2 === 0 ? 2.5 : 1.5;
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(a) * inner, cy + Math.sin(a) * inner);
+      ctx.lineTo(cx + Math.cos(a) * (r - 11), cy + Math.sin(a) * (r - 11));
+      ctx.stroke();
+    }
+
+    // Center readout
+    ctx.fillStyle = "#9d927d";
+    ctx.font = "700 10px 'Segoe UI', sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("BAR PRESSURE", cx, cy + 44);
+    ctx.fillStyle = sim.inDanger ? "#ff6549" : sim.inBand ? "#ffe066" : "#efe5cf";
+    ctx.font = "800 28px ui-monospace, Consolas, monospace";
+    ctx.fillText(Math.round(sim.pressure).toString().padStart(2, "0"), cx, cy + 72);
+
+    // Needle
+    const nAng = startA + (sim.manometerLevel / 100) * sweep;
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(nAng);
+    ctx.fillStyle = "#e24a2f";
+    ctx.beginPath();
+    ctx.moveTo(-18, -3.5);
+    ctx.lineTo(r - 22, 0);
+    ctx.lineTo(-18, 3.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+
+    // Center brass cap
+    ctx.fillStyle = "#c59b43";
+    ctx.beginPath();
+    ctx.arc(cx, cy, 10, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#2b210e";
+    ctx.beginPath();
+    ctx.arc(cx, cy, 4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawCrucibleFurnace() {
+    const cx = 638;
+    const pNorm = sim.pressure / 100;
+
+    // Furnace coal hearth bed underneath
+    const hearthGrad = ctx.createRadialGradient(cx, 502, 16, cx, 502, 150);
+    hearthGrad.addColorStop(0, input.intake ? "#fff1b0" : "#ffba3b");
+    hearthGrad.addColorStop(0.35, "#ff5e14");
+    hearthGrad.addColorStop(0.75, "#7d2207");
+    hearthGrad.addColorStop(1, "rgba(18, 12, 10, 0)");
+    ctx.fillStyle = hearthGrad;
+    ctx.fillRect(cx - 170, 435, 340, 100);
+
+    // Furnace iron grate bars
+    ctx.fillStyle = "#181b21";
+    ctx.fillRect(cx - 138, 496, 276, 18);
+    for (let gx = cx - 122; gx <= cx + 122; gx += 22) {
+      ctx.fillStyle = "#2f3540";
+      ctx.fillRect(gx, 490, 9, 24);
+    }
+
+    // Crucible molten stream during pour animation
+    if (sim.pourAnim > 0) {
+      const streamAlpha = Math.min(1, sim.pourAnim * 1.4);
+      const streamW = 16 + Math.sin(sim.time * 40) * 4;
+      const sGrad = ctx.createLinearGradient(cx - streamW, 0, cx + streamW, 0);
+      sGrad.addColorStop(0, `rgba(255, 110, 20, ${streamAlpha})`);
+      sGrad.addColorStop(0.5, `rgba(255, 240, 165, ${streamAlpha})`);
+      sGrad.addColorStop(1, `rgba(255, 110, 20, ${streamAlpha})`);
+      ctx.fillStyle = sGrad;
+      ctx.fillRect(cx - streamW * 0.5, 432, streamW, 92);
+    }
+
+    // Main crucible vessel body
+    const topY = 238;
+    const botY = 442;
+    const topW = 248;
+    const botW = 186;
+
+    // Outer cast-iron shell path
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(cx - topW / 2, topY);
+    ctx.lineTo(cx + topW / 2, topY);
+    ctx.lineTo(cx + botW / 2, botY);
+    ctx.quadraticCurveTo(cx, botY + 26, cx - botW / 2, botY);
+    ctx.closePath();
+
+    const ironGrad = ctx.createLinearGradient(cx - topW / 2, 0, cx + topW / 2, 0);
+    ironGrad.addColorStop(0, "#15181d");
+    ironGrad.addColorStop(0.28, "#39404b");
+    ironGrad.addColorStop(0.62, "#242931");
+    ironGrad.addColorStop(1, "#0f1216");
+    ctx.fillStyle = ironGrad;
+    ctx.fill();
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = sim.inDanger ? "#d9432e" : "#4b515c";
+    ctx.stroke();
+
+    // Inner recessed sight-window showing molten metal
+    const winX = cx - 86;
+    const winY = 270;
+    const winW = 172;
+    const winH = 148;
+    ctx.save();
+    roundRect(ctx, winX, winY, winW, winH, 16);
+    ctx.clip();
+
+    // Dark chamber interior
+    ctx.fillStyle = "#160a06";
+    ctx.fillRect(winX, winY, winW, winH);
+
+    // Molten fill height tied to batchCharge + slight pressure expansion
+    const fillFrac = 0.25 + (sim.batchCharge / 100) * 0.62;
+    const liquidTop = winY + winH - winH * fillFrac;
+
+    const liqGrad = ctx.createLinearGradient(0, liquidTop - 12, 0, winY + winH);
+    liqGrad.addColorStop(0, "#fff2ad");
+    liqGrad.addColorStop(0.18, sim.inBand ? "#ffca3a" : "#ff8d24");
+    liqGrad.addColorStop(0.65, "#d64212");
+    liqGrad.addColorStop(1, "#6b1806");
+    ctx.fillStyle = liqGrad;
+
+    ctx.beginPath();
+    ctx.moveTo(winX, winY + winH);
+    for (let x = winX; x <= winX + winW + 4; x += 8) {
+      const wave =
+        Math.sin(x * 0.06 + sim.time * (3.5 + pNorm * 5)) * (3 + pNorm * 5.5) +
+        Math.cos(x * 0.11 - sim.time * 4.2) * 2.5;
+      ctx.lineTo(x, liquidTop + wave);
+    }
+    ctx.lineTo(winX + winW, winY + winH);
+    ctx.closePath();
+    ctx.fill();
+
+    // Bubbling slag highlights
+    for (let b = 0; b < 5; b++) {
+      const bx = winX + 24 + ((b * 37 + sim.time * 14 * (b % 2 ? 1 : -1)) % (winW - 48) + (winW - 48)) % (winW - 48);
+      const by = liquidTop + 18 + Math.sin(sim.time * 3 + b * 2.1) * 14;
+      const br = 3 + Math.sin(sim.time * 5 + b) * 1.5;
+      ctx.fillStyle = "rgba(255, 240, 175, 0.5)";
+      ctx.beginPath();
+      ctx.arc(bx, by, br, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Cracks when hull integrity is low
+    if (sim.cracks.length > 0) {
+      ctx.strokeStyle = "#fff4be";
+      ctx.lineWidth = 2;
+      for (const c of sim.cracks) {
+        ctx.beginPath();
+        ctx.moveTo(c.x, c.y);
+        ctx.lineTo(c.x + Math.cos(c.ang) * c.len * 0.55, c.y + Math.sin(c.ang) * c.len * 0.55);
+        ctx.lineTo(c.x + Math.cos(c.ang + 0.5) * c.len, c.y + Math.sin(c.ang + 0.5) * c.len);
+        ctx.stroke();
+      }
+    }
+
+    // Heavy glass glare over sight-window
+    const glassGlare = ctx.createLinearGradient(winX, winY, winX + winW, winY + winH);
+    glassGlare.addColorStop(0, "rgba(255,255,255,0.16)");
+    glassGlare.addColorStop(0.25, "rgba(255,255,255,0.03)");
+    glassGlare.addColorStop(1, "rgba(0,0,0,0.22)");
+    ctx.fillStyle = glassGlare;
+    ctx.fillRect(winX, winY, winW, winH);
+    ctx.restore();
+
+    // Window brass frame
+    ctx.strokeStyle = sim.batchCharge >= 92 ? "#ffe066" : "#a88235";
+    ctx.lineWidth = sim.batchCharge >= 92 ? 4 : 3;
+    roundRect(ctx, winX, winY, winW, winH, 16);
+    ctx.stroke();
+
+    // Crucible top rim & dome cap
+    ctx.fillStyle = "#2b303a";
+    ctx.fillRect(cx - topW / 2 - 14, topY - 18, topW + 28, 22);
+    ctx.strokeStyle = "#9c7834";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(cx - topW / 2 - 14, topY - 18, topW + 28, 22);
+
+    // Top pressure dome
+    ctx.fillStyle = "#252a33";
+    ctx.beginPath();
+    ctx.arc(cx, topY - 18, 74, Math.PI, 0);
+    ctx.fill();
+    ctx.strokeStyle = "#6c5529";
+    ctx.stroke();
+
+    // Horizontal iron reinforcing bands
+    for (const by of [258, 424]) {
+      ctx.fillStyle = "#8a6a2a";
+      ctx.fillRect(cx - (by === 258 ? 124 : 96), by, by === 258 ? 248 : 192, 8);
+    }
+
+    // Batch Charge progress bar directly beneath crucible window
+    const barW = 190;
+    const barX = cx - barW / 2;
+    const barY = 456;
+    ctx.fillStyle = "rgba(8, 10, 14, 0.85)";
+    roundRect(ctx, barX, barY, barW, 14, 4);
+    ctx.fill();
+    const fillW = (sim.batchCharge / 100) * (barW - 4);
+    ctx.fillStyle = sim.batchCharge >= 92 ? "#ffe066" : sim.batchCharge >= 45 ? "#ff9f2e" : "#706554";
+    roundRect(ctx, barX + 2, barY + 2, fillW, 10, 3);
+    ctx.fill();
+    ctx.strokeStyle = "rgba(197, 155, 67, 0.65)";
+    ctx.lineWidth = 1.2;
+    roundRect(ctx, barX, barY, barW, 14, 4);
+    ctx.stroke();
+
+    ctx.fillStyle = sim.batchCharge >= 45 ? "#ffe7a0" : "#9c917c";
+    ctx.font = "700 10px 'Segoe UI', sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(
+      sim.batchCharge >= 92 ? "BATCH READY — POUR!" : sim.batchCharge >= 45 ? `MELT ${Math.round(sim.batchCharge)}%` : "HEATING CHARGE",
+      cx,
+      barY - 5
+    );
+
+    ctx.restore();
+  }
+
+  function drawManometerUTube() {
+    // Panel frame on the right
+    const px = 964;
+    const py = 122;
+    const pw = 236;
+    const ph = 400;
+
+    ctx.fillStyle = "#171b22";
+    ctx.strokeStyle = "#7a5f2c";
+    ctx.lineWidth = 3;
+    roundRect(ctx, px, py, pw, ph, 12);
+    ctx.fill();
+    ctx.stroke();
+
+    // Brass rivets on panel
+    ctx.fillStyle = "#a68238";
+    for (const [rx, ry] of [[px + 12, py + 12], [px + pw - 12, py + 12], [px + 12, py + ph - 12], [px + pw - 12, py + ph - 12]]) {
+      ctx.beginPath();
+      ctx.arc(rx, ry, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Header plate
+    ctx.fillStyle = "#e5be67";
+    ctx.font = "800 13px 'Segoe UI', sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("MANOMETER", px + pw / 2, py + 28);
+
+    // U-tube geometry
+    const tubeTop = py + 52;
+    const tubeBot = py + ph - 52;
+    const tubeH = tubeBot - tubeTop;
+    const leftX = px + 68;
+    const rightX = px + 148;
+    const tubeW = 34;
+
+    // Background etched danger bands inside scale area
+    const dangerTopY = tubeTop + tubeH * (1 - 0.86);
+    const dangerBotY = tubeTop + tubeH * (1 - 0.13);
+    ctx.fillStyle = "rgba(226, 67, 46, 0.22)";
+    ctx.fillRect(rightX - 24, tubeTop, 48, dangerTopY - tubeTop);
+    ctx.fillStyle = "rgba(85, 168, 224, 0.20)";
+    ctx.fillRect(rightX - 24, dangerBotY, 48, tubeBot - dangerBotY);
+
+    // Brass sliding Target Equilibrium Bracket on right tube
+    const bandTop = tubeTop + tubeH * (1 - Math.min(100, sim.targetCenter + sim.targetHalfWidth) / 100);
+    const bandBot = tubeTop + tubeH * (1 - Math.max(0, sim.targetCenter - sim.targetHalfWidth) / 100);
+    ctx.fillStyle = sim.inBand ? "rgba(255, 224, 90, 0.32)" : "rgba(197, 155, 67, 0.18)";
+    ctx.fillRect(rightX - 30, bandTop, 60, bandBot - bandTop);
+    ctx.strokeStyle = sim.inBand ? "#ffe066" : "#c59b43";
+    ctx.lineWidth = sim.inBand ? 3 : 2;
+    ctx.strokeRect(rightX - 30, bandTop, 60, bandBot - bandTop);
+
+    // Glass tube dark cavity
+    const drawUTubePath = () => {
+      ctx.beginPath();
+      ctx.moveTo(leftX, tubeTop);
+      ctx.lineTo(leftX, tubeBot - 12);
+      ctx.arc((leftX + rightX) / 2, tubeBot - 12, (rightX - leftX) / 2, Math.PI, 0, true);
+      ctx.lineTo(rightX, tubeTop);
+    };
+
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.strokeStyle = "#0b0d10";
+    ctx.lineWidth = tubeW + 8;
+    drawUTubePath();
+    ctx.stroke();
+
+    ctx.strokeStyle = "#1d222b";
+    ctx.lineWidth = tubeW;
+    drawUTubePath();
+    ctx.stroke();
+
+    // Glowing mercury/amber fluid inside U-tube
+    const rightFrac = Math.max(0, Math.min(1, sim.manometerLevel / 100));
+    const leftFrac = 1 - rightFrac; // U-tube balance mirror!
+    const rightFluidY = tubeTop + tubeH * (1 - rightFrac);
+    const leftFluidY = tubeTop + tubeH * (1 - leftFrac);
+
+    ctx.save();
+    // Clip to tube interior
+    ctx.lineWidth = tubeW - 8;
+    ctx.strokeStyle = "#ff9d26";
+    ctx.beginPath();
+    ctx.moveTo(leftX, leftFluidY);
+    ctx.lineTo(leftX, tubeBot - 12);
+    ctx.arc((leftX + rightX) / 2, tubeBot - 12, (rightX - leftX) / 2, Math.PI, 0, true);
+    ctx.lineTo(rightX, rightFluidY);
+    ctx.stroke();
+
+    // Hot fluid core glow
+    ctx.lineWidth = tubeW - 18;
+    ctx.strokeStyle = sim.inDanger ? "#ff4d36" : sim.inBand ? "#ffe87a" : "#ffca4a";
+    ctx.stroke();
+    ctx.restore();
+
+    // Meniscus caps
+    ctx.fillStyle = "#fff2bd";
+    ctx.beginPath();
+    ctx.ellipse(leftX, leftFluidY, tubeW * 0.34, 4, 0, 0, Math.PI * 2);
+    ctx.ellipse(rightX, rightFluidY, tubeW * 0.34, 4, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Specular glass highlight stripe
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.22)";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(leftX - 8, tubeTop + 8);
+    ctx.lineTo(leftX - 8, tubeBot - 16);
+    ctx.moveTo(rightX - 8, tubeTop + 8);
+    ctx.lineTo(rightX - 8, tubeBot - 16);
+    ctx.stroke();
+
+    // Graduation ticks & labels
+    ctx.fillStyle = "#cfc3ad";
+    ctx.font = "700 10px ui-monospace, Consolas, monospace";
+    ctx.textAlign = "left";
+    for (let v = 0; v <= 100; v += 20) {
+      const y = tubeTop + tubeH * (1 - v / 100);
+      ctx.strokeStyle = v >= 80 ? "#ff684a" : "#8b7f6b";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(rightX + 20, y);
+      ctx.lineTo(rightX + 29, y);
+      ctx.stroke();
+      ctx.fillText(String(v), rightX + 34, y + 3);
+    }
+
+    // Status LED at bottom
+    const statusText = sim.inDanger ? "CRITICAL" : sim.inBand ? "LOCKED" : "UNSTABLE";
+    const statusCol = sim.inDanger ? "#ff4e36" : sim.inBand ? "#ffe066" : "#a89c88";
+    ctx.fillStyle = statusCol;
+    ctx.beginPath();
+    ctx.arc(px + pw / 2 - 42, py + ph - 20, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.font = "800 11px 'Segoe UI', sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText(statusText, px + pw / 2 - 30, py + ph - 16);
+  }
+
+  function drawDiegeticControls() {
+    for (const [id, r] of Object.entries(CONTROLS)) {
+      const active =
+        (id === "intake" && input.intake) ||
+        (id === "vent" && input.vent) ||
+        (id === "damper" && input.damper && !sim.damperCooldown && sim.damperEnergy > 0) ||
+        (id === "pour" && sim.pourAnim > 0.35);
+
+      const ready = id === "pour" && sim.batchCharge >= 92;
+
+      const grad = ctx.createLinearGradient(0, r.y, 0, r.y + r.h);
+      if (active) {
+        grad.addColorStop(0, id === "vent" ? "#2d4c66" : "#9c5e18");
+        grad.addColorStop(1, "#1b1d22");
+      } else {
+        grad.addColorStop(0, ready ? "#5a461c" : "#282e38");
+        grad.addColorStop(1, "#14171c");
+      }
+
+      ctx.fillStyle = grad;
+      roundRect(ctx, r.x, r.y + (active ? 3 : 0), r.w, r.h - (active ? 3 : 0), 8);
+      ctx.fill();
+
+      ctx.strokeStyle = ready
+        ? "#ffe066"
+        : active
+        ? "#ffba4a"
+        : "rgba(197, 155, 67, 0.45)";
+      ctx.lineWidth = ready || active ? 2.5 : 1.5;
+      roundRect(ctx, r.x, r.y + (active ? 3 : 0), r.w, r.h - (active ? 3 : 0), 8);
+      ctx.stroke();
+
+      // Label
+      ctx.fillStyle = active || ready ? "#fff2c2" : "#e9e0cc";
+      ctx.font = "900 15px 'Segoe UI', sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(r.label, r.x + r.w / 2, r.y + 42 + (active ? 2 : 0));
+
+      // Key badge
+      ctx.fillStyle = "#c59b43";
+      ctx.font = "700 11px ui-monospace, Consolas, monospace";
+      ctx.fillText(`[${r.key}]`, r.x + r.w / 2, r.y + 66 + (active ? 2 : 0));
+
+      // Extra mini meter for Damper energy & Pour charge
+      if (id === "damper") {
+        const mw = r.w - 30;
+        const mx = r.x + 15;
+        const my = r.y + 82;
+        ctx.fillStyle = "#0d1014";
+        ctx.fillRect(mx, my, mw, 10);
+        ctx.fillStyle = sim.damperCooldown ? "#b84433" : "#6ab9ff";
+        ctx.fillRect(mx + 1, my + 1, Math.max(0, (mw - 2) * (sim.damperEnergy / 100)), 8);
+      } else if (id === "pour") {
+        const mw = r.w - 36;
+        const mx = r.x + 18;
+        const my = r.y + 82;
+        ctx.fillStyle = "#0d1014";
+        ctx.fillRect(mx, my, mw, 10);
+        ctx.fillStyle = sim.batchCharge >= 92 ? "#ffe066" : sim.batchCharge >= 45 ? "#ff9d2e" : "#5e574a";
+        ctx.fillRect(mx + 1, my + 1, (mw - 2) * (sim.batchCharge / 100), 8);
+      } else {
+        // Valve icon indicator circle
+        const vy = r.y + 88;
+        ctx.fillStyle = active ? (id === "intake" ? "#ff942e" : "#78c6ff") : "#363c46";
+        ctx.beginPath();
+        ctx.arc(r.x + r.w / 2, vy, 7, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  function drawParticles() {
+    for (const st of steams) {
+      const a = Math.max(0, st.life / st.maxLife) * (st.dark ? 0.38 : 0.28);
+      ctx.fillStyle = st.dark ? `rgba(45, 42, 40, ${a})` : `rgba(220, 224, 228, ${a})`;
+      ctx.beginPath();
+      ctx.arc(st.x, st.y, st.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    for (const s of sparks) {
+      const a = Math.max(0, s.life / s.maxLife);
+      ctx.fillStyle = s.color;
+      ctx.globalAlpha = a;
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, s.size, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawTopHUD() {
+    // Score plate (top-left)
+    drawHUDPlate(24, 14, 185, 58, "YIELD SCORE", Math.floor(sim.score).toLocaleString(), "#ffe08a");
+    drawHUDPlate(220, 14, 118, 58, "COMBO", `x${sim.combo}`, sim.combo >= 3 ? "#ffe066" : "#e9e0cc");
+    drawHUDPlate(349, 14, 112, 58, "HEAT", `${sim.heat}`, "#ff9d42");
+
+    // Crucible Integrity bar (top-center)
+    const ix = 480;
+    const iy = 14;
+    const iw = 320;
+    const ih = 58;
+    ctx.fillStyle = "rgba(18, 21, 27, 0.9)";
+    ctx.strokeStyle = sim.integrity < 35 ? "#e2432e" : "rgba(197, 155, 67, 0.55)";
+    ctx.lineWidth = 2;
+    roundRect(ctx, ix, iy, iw, ih, 5);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = "#a89d89";
+    ctx.font = "700 10px 'Segoe UI', sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText("CRUCIBLE INTEGRITY", ix + 14, iy + 20);
+    ctx.textAlign = "right";
+    ctx.fillStyle = sim.integrity < 35 ? "#ff684a" : "#e9e0cc";
+    ctx.font = "800 12px ui-monospace, Consolas, monospace";
+    ctx.fillText(`${Math.ceil(sim.integrity)}%`, ix + iw - 14, iy + 20);
+
+    const bx = ix + 14;
+    const by = iy + 30;
+    const bw = iw - 28;
+    ctx.fillStyle = "#0b0d10";
+    ctx.fillRect(bx, by, bw, 16);
+    const col = sim.integrity > 60 ? "#d9a73e" : sim.integrity > 30 ? "#ff7d2a" : "#e2432e";
+    ctx.fillStyle = col;
+    ctx.fillRect(bx + 2, by + 2, Math.max(0, (bw - 4) * (sim.integrity / 100)), 12);
+    ctx.strokeStyle = "rgba(255,255,255,0.12)";
+    ctx.strokeRect(bx, by, bw, 16);
+
+    // Pours counter next to integrity
+    drawHUDPlate(812, 14, 118, 58, "POURS", `${sim.pours}`, "#e9e0cc");
+  }
+
+  function drawHUDPlate(x, y, w, h, label, value, color) {
+    ctx.fillStyle = "rgba(18, 21, 27, 0.9)";
+    ctx.strokeStyle = "rgba(197, 155, 67, 0.52)";
+    ctx.lineWidth = 1.8;
+    roundRect(ctx, x, y, w, h, 5);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = "#a89d89";
+    ctx.font = "700 10px 'Segoe UI', sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText(label, x + 12, y + 19);
+
+    ctx.fillStyle = color;
+    ctx.font = "800 22px ui-monospace, Consolas, monospace";
+    ctx.fillText(value, x + 12, y + 46);
+  }
+
+  function drawBannerAndPopups() {
+    if (sim.bannerTimer > 0 && mode === "playing") {
+      const a = Math.min(1, sim.bannerTimer * 1.6);
+      ctx.save();
+      ctx.globalAlpha = a;
+      ctx.fillStyle = "rgba(10, 12, 16, 0.82)";
+      ctx.strokeStyle = sim.bannerColor;
+      ctx.lineWidth = 2;
+      roundRect(ctx, 430, 88, 416, 34, 4);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = sim.bannerColor;
+      ctx.font = "800 13px 'Segoe UI', sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(sim.bannerText, 638, 110);
+      ctx.restore();
+    }
+
+    for (const p of popups) {
+      const a = Math.max(0, p.life / p.maxLife);
+      ctx.save();
+      ctx.globalAlpha = a;
+      ctx.font = "900 18px 'Segoe UI', sans-serif";
+      ctx.textAlign = "center";
+      ctx.strokeStyle = "rgba(0,0,0,0.8)";
+      ctx.lineWidth = 4;
+      ctx.strokeText(p.text, p.x, p.y);
+      ctx.fillStyle = p.color;
+      ctx.fillText(p.text, p.x, p.y);
+      ctx.restore();
+    }
+  }
+
+  function drawVignetteAndFlashes() {
+    const vig = ctx.createRadialGradient(W / 2, H / 2, W * 0.28, W / 2, H / 2, W * 0.72);
+    vig.addColorStop(0, "rgba(0,0,0,0)");
+    vig.addColorStop(1, "rgba(0,0,0,0.62)");
+    ctx.fillStyle = vig;
+    ctx.fillRect(0, 0, W, H);
+
+    if (sim.hitFlash > 0) {
+      ctx.fillStyle = `rgba(226, 67, 46, ${sim.hitFlash * 0.28})`;
+      ctx.fillRect(0, 0, W, H);
+    }
+    if (sim.goodFlash > 0) {
+      ctx.fillStyle = `rgba(255, 224, 102, ${sim.goodFlash * 0.2})`;
+      ctx.fillRect(0, 0, W, H);
+    }
+  }
+
+  function roundRect(context, x, y, w, h, r) {
+    context.beginPath();
+    context.moveTo(x + r, y);
+    context.arcTo(x + w, y, x + w, y + h, r);
+    context.arcTo(x + w, y + h, x, y + h, r);
+    context.arcTo(x, y + h, x, y, r);
+    context.arcTo(x, y, x + w, y, r);
+    context.closePath();
+  }
+
+  // Main RAF loop
+  let lastTime = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+    lastTime = now;
+    update(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+
+  // Boot
+  buildPatterns();
+  resize();
+  requestAnimationFrame(frame);
+})();
