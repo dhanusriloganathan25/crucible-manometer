@@ -392,6 +392,11 @@
     sim.objTargetPours = 3;
     sim.objTargetActs = 2;
     sim.objTier = 1;
+    sim.stage = 1;        // 1 = Guided Beginner Stage, 2 = Full Foundry
+    sim.guideStep = 1;    // 1: walk to manometer, 2: activate, 3: pour batch
+    sim.targetHalfWidth = 17; // generous beginner equilibrium band
+    sim.batchCharge = 55;     // quick first pour in guided stage
+    sim.bannerText = "GUIDED STAGE — FOLLOW STEPS BELOW";
     sparks.length = 0;
     steams.length = 0;
     popups.length = 0;
@@ -748,8 +753,8 @@
     audio.init();
     const { x, y } = screenToLogical(e.clientX, e.clientY);
 
-    // Click AUX ΔP manometer to equalize
-    if (hitTestAuxManometer(x, y)) {
+    // Click AUX ΔP manometer to equalize (only active in Stage 2: Full Foundry)
+    if (sim.stage >= 2 && hitTestAuxManometer(x, y)) {
       activateManometer("aux");
       return;
     }
@@ -866,12 +871,31 @@
     // Update nearby manometer detection & activation cooldowns
     sim.auxCooldown = Math.max(0, sim.auxCooldown - dt);
     sim.masterCooldown = Math.max(0, sim.masterCooldown - dt);
-    if (Math.abs(player.x - AUX_RECT.cx) <= 95) {
+    if (sim.stage >= 2 && Math.abs(player.x - AUX_RECT.cx) <= 95) {
       sim.nearbyManometer = "aux";
     } else if (Math.abs(player.x - (MANO_RECT.px + MANO_RECT.pw / 2)) <= 145) {
       sim.nearbyManometer = "master";
     } else {
       sim.nearbyManometer = null;
+    }
+
+    // Advance guided beginner stage steps smoothly
+    if (sim.stage === 1) {
+      if (sim.guideStep === 1 && sim.nearbyManometer === "master") {
+        sim.guideStep = 2;
+        audio.tone(520, 0.12, "triangle", 0.07, 680);
+      } else if (sim.guideStep === 2 && sim.activations >= 1) {
+        sim.guideStep = 3;
+        audio.tone(600, 0.14, "triangle", 0.08, 760);
+      } else if (sim.guideStep === 3 && sim.pours >= 1) {
+        sim.stage = 2;
+        sim.guideStep = 4;
+        sim.targetHalfWidth = 13;
+        sim.score += 250;
+        sim.goodFlash = 0.45;
+        audio.tone(587, 0.16, "triangle", 0.1, 880);
+        showBanner("GUIDED STAGE COMPLETE! +250 — FULL FOUNDRY", "#ffe066", 3.0);
+      }
     }
 
     // Ambient embers always drift
@@ -967,33 +991,37 @@
     const targetDiff = sim.targetGoal - sim.targetCenter;
     sim.targetCenter += targetDiff * Math.min(1, dt * (0.75 + sim.heat * 0.12));
 
-    // Surge events
-    sim.surgeTimer -= dt;
-    if (sim.surgeTimer <= 0 && sim.surgeActive <= 0) {
-      sim.surgeActive = 2.6 + Math.min(2.0, sim.heat * 0.25);
-      sim.surgeDir = Math.random() < 0.62 ? 1 : -1;
-      sim.surgeTimer = Math.max(5.0, 9.5 - sim.heat * 0.5);
-      showBanner(
-        sim.surgeDir > 0 ? "COAL SURGE — VENT EXCESS!" : "COLD DRAFT — STOKE HARD!",
-        sim.surgeDir > 0 ? "#ff6835" : "#59b8ff",
-        2.1
-      );
-      audio.tone(sim.surgeDir > 0 ? 440 : 185, 0.22, "sawtooth", 0.06);
+    // Surge events (only in Stage 2: Full Foundry — calm during guided beginner stage)
+    if (sim.stage >= 2) {
+      sim.surgeTimer -= dt;
+      if (sim.surgeTimer <= 0 && sim.surgeActive <= 0) {
+        sim.surgeActive = 2.6 + Math.min(2.0, sim.heat * 0.25);
+        sim.surgeDir = Math.random() < 0.62 ? 1 : -1;
+        sim.surgeTimer = Math.max(5.0, 9.5 - sim.heat * 0.5);
+        showBanner(
+          sim.surgeDir > 0 ? "COAL SURGE — VENT EXCESS!" : "COLD DRAFT — STOKE HARD!",
+          sim.surgeDir > 0 ? "#ff6835" : "#59b8ff",
+          2.1
+        );
+        audio.tone(sim.surgeDir > 0 ? 440 : 185, 0.22, "sawtooth", 0.06);
+      }
+    } else {
+      sim.surgeActive = 0;
     }
     if (sim.surgeActive > 0) {
       sim.surgeActive = Math.max(0, sim.surgeActive - dt);
     }
 
-    // Natural furnace pressure acceleration
+    // Natural furnace pressure acceleration (gentler in Stage 1 beginner mode)
+    const stageCalm = sim.stage === 1 ? 0.45 : 1.0;
     let accel = 0;
-    // Slight intrinsic drift wave + random coal flicker
     const driftWave =
-      Math.sin(sim.time * (0.95 + sim.heat * 0.14)) * 12 * heatFactor +
-      Math.sin(sim.time * 2.45 + 1.3) * 6.5 * heatFactor;
+      Math.sin(sim.time * (0.95 + sim.heat * 0.14)) * 12 * heatFactor * stageCalm +
+      Math.sin(sim.time * 2.45 + 1.3) * 6.5 * heatFactor * stageCalm;
     accel += driftWave * volMult;
 
     // Slight thermal bias upward as furnace warms
-    accel += 2.8 * volMult;
+    accel += 2.8 * volMult * stageCalm;
 
     // Surge push
     if (sim.surgeActive > 0) {
@@ -1181,7 +1209,7 @@
     drawPipesAndManifold();
     drawConveyorBelts();
     drawLeftGaugePanel();
-    drawAuxManometer();
+    if (sim.stage >= 2) drawAuxManometer();
     drawCrucibleFurnace();
     drawManometerUTube();
     drawObstaclesAndHazards();
@@ -1211,8 +1239,10 @@
       return;
     }
 
-    // Update foundry hazards (floor steam grates & falling slag drops)
-    updateHazards(dt);
+    // Update foundry hazards (paused during calm Stage 1 guided mode)
+    if (sim.stage >= 2) {
+      updateHazards(dt);
+    }
 
     const moveDir = (input.right ? 1 : 0) - (input.left ? 1 : 0);
     if (moveDir !== 0) {
@@ -1798,7 +1828,9 @@
     }
 
     // Large industrial holding tanks linked directly to left/right manometer columns
+    // Stage 1 (Guided Beginner) keeps only 2 clear tanks: VAT-01 (L) & VAT-02 (R)
     for (const tk of tanks) {
+      if (sim.stage === 1 && tk.id !== "VAT-01" && tk.id !== "VAT-02") continue;
       drawSingleTank(tk.x, tk.y, tk.w, tk.h, tk.pressure / 100, tk.id, tk.pressure, tk.source);
     }
   }
@@ -3106,8 +3138,27 @@
   }
 
   function drawBannerAndPopups() {
-    // Persistent pressure instability / danger warning banner
-    if (mode === "playing" && (sim.pressureState === "UNSTABLE" || sim.pressureState === "DANGER")) {
+    // Persistent guided beginner coaching banner (Stage 1)
+    if (mode === "playing" && sim.stage === 1 && sim.pressureState === "SAFE") {
+      const guideText =
+        sim.guideStep === 1
+          ? "GUIDED 1/3: WALK RIGHT [D / →] TO THE SLAG MANOMETER  ▶"
+          : sim.guideStep === 2
+          ? "GUIDED 2/3: ACTIVATE SLAG MANOMETER  [E] OR CLICK IT"
+          : "GUIDED 3/3: HOLD BAND & PRESS [SPACE] TO POUR BATCH";
+      ctx.save();
+      ctx.fillStyle = "rgba(12, 18, 16, 0.92)";
+      ctx.strokeStyle = "#6fe096";
+      ctx.lineWidth = 2;
+      roundRect(ctx, 378, 86, 520, 34, 5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = "#b8ffd0";
+      ctx.font = "800 12px ui-monospace, Consolas, monospace";
+      ctx.textAlign = "center";
+      ctx.fillText(guideText, 638, 108);
+      ctx.restore();
+    } else if (mode === "playing" && (sim.pressureState === "UNSTABLE" || sim.pressureState === "DANGER")) {
       const pulse = 0.65 + 0.35 * Math.sin(sim.time * (sim.inDanger ? 14 : 7));
       const isHigh = sim.pressure > 50;
       const msg = sim.inDanger
