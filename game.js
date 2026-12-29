@@ -286,6 +286,14 @@
   sim.dragColumn = null; // null | "left" | "right"
   sim.hoverColumn = null;
 
+  // Linked industrial molten-slag tanks with individual pressure values
+  const tanks = [
+    { id: "VAT-01", source: "left",  pressure: 54, vel: 0, bias:  4, lag: 2.2, x: 12,   y: 126, w: 92, h: 306 },
+    { id: "SLAG-A", source: "left",  pressure: 44, vel: 0, bias: -6, lag: 3.8, x: 406,  y: 148, w: 84, h: 260 },
+    { id: "HOLD-B", source: "right", pressure: 46, vel: 0, bias: -4, lag: 3.6, x: 800,  y: 154, w: 88, h: 254 },
+    { id: "VAT-02", source: "right", pressure: 56, vel: 0, bias:  6, lag: 2.0, x: 1206, y: 134, w: 66, h: 294 },
+  ];
+
   const MANO_RECT = { px: 964, py: 122, pw: 236, ph: 400, tubeTop: 174, tubeBot: 470, leftX: 1032, rightX: 1112, tubeW: 34 };
   const slagBubbles = [];
   for (let i = 0; i < 18; i++) {
@@ -794,6 +802,13 @@
       sim.manometerVel += diff * 36 * dt;
       sim.manometerVel *= 0.88;
       sim.manometerLevel += sim.manometerVel * dt;
+      sim.leftCol = 100 - sim.manometerLevel;
+      sim.rightCol = sim.manometerLevel;
+      for (let i = 0; i < tanks.length; i++) {
+        const tk = tanks[i];
+        const target = (tk.source === "left" ? sim.leftCol : sim.rightCol) + tk.bias;
+        tk.pressure += (Math.max(5, Math.min(95, target)) - tk.pressure) * Math.min(1, dt * tk.lag);
+      }
       audio.updateAmbient(dt, sim.pressure, false, false, false);
       return;
     }
@@ -921,6 +936,17 @@
         b.side = Math.random() < 0.5 ? "left" : "right";
         b.xOff = (Math.random() - 0.5) * 14;
       }
+    }
+
+    // Update linked tank individual pressures driven by left/right manometer columns
+    for (let i = 0; i < tanks.length; i++) {
+      const tk = tanks[i];
+      const base = tk.source === "left" ? sim.leftCol : sim.rightCol;
+      const harmonic = Math.sin(sim.time * (1.2 + i * 0.35) + i * 1.4) * 2.2;
+      const goal = Math.max(0, Math.min(100, base + tk.bias + harmonic));
+      tk.vel += (goal - tk.pressure) * (14 * tk.lag) * dt;
+      tk.vel *= Math.pow(0.055, dt);
+      tk.pressure = Math.max(0, Math.min(100, tk.pressure + tk.vel * dt));
     }
 
     // Check band & danger states
@@ -1414,18 +1440,20 @@
       ctx.stroke();
     }
 
-    // Large industrial holding tanks with glowing molten sight-windows
-    drawSingleTank(12, 126, 92, 306, 0.68 + Math.sin(sim.time * 0.7) * 0.05, "VAT-01");
-    drawSingleTank(406, 148, 84, 260, 0.56 + Math.cos(sim.time * 0.9) * 0.06, "SLAG-A");
-    drawSingleTank(800, 154, 88, 254, 0.72 + Math.sin(sim.time * 0.8 + 1.4) * 0.05, "HOLD-B");
-    drawSingleTank(1206, 134, 66, 294, 0.62 + Math.cos(sim.time * 0.65 + 0.8) * 0.05, "VAT-02");
+    // Large industrial holding tanks linked directly to left/right manometer columns
+    for (const tk of tanks) {
+      drawSingleTank(tk.x, tk.y, tk.w, tk.h, tk.pressure / 100, tk.id, tk.pressure, tk.source);
+    }
   }
 
-  function drawSingleTank(x, y, w, h, fillFrac, label) {
+  function drawSingleTank(x, y, w, h, fillFrac, label, pressure, source) {
     ctx.save();
+    const isHigh = pressure >= 82;
+    const isLow = pressure <= 18;
+
     // Tank outer glow
     const tg = ctx.createRadialGradient(x + w / 2, y + h * 0.6, 10, x + w / 2, y + h * 0.6, w * 1.25);
-    tg.addColorStop(0, "rgba(255, 112, 24, 0.16)");
+    tg.addColorStop(0, isHigh ? "rgba(255, 68, 36, 0.24)" : isLow ? "rgba(85, 168, 224, 0.16)" : "rgba(255, 112, 24, 0.16)");
     tg.addColorStop(1, "rgba(0, 0, 0, 0)");
     ctx.fillStyle = tg;
     ctx.fillRect(x - 36, y - 16, w + 72, h + 40);
@@ -1439,8 +1467,8 @@
     ctx.fillStyle = bodyGrad;
     roundRect(ctx, x, y, w, h, 18);
     ctx.fill();
-    ctx.strokeStyle = "#414752";
-    ctx.lineWidth = 2;
+    ctx.strokeStyle = isHigh ? "#e24a32" : isLow ? "#58a8df" : "#414752";
+    ctx.lineWidth = isHigh ? 2.5 : 2;
     ctx.stroke();
 
     // Domed top cap highlight
@@ -1462,42 +1490,52 @@
     const sw = Math.max(18, Math.round(w * 0.28));
     const sx = x + (w - sw) / 2;
     const sy = y + 32;
-    const sh = h - 76;
+    const sh = h - 82;
     ctx.save();
     roundRect(ctx, sx, sy, sw, sh, 6);
     ctx.clip();
     ctx.fillStyle = "#160a06";
     ctx.fillRect(sx, sy, sw, sh);
 
-    const fluidTop = sy + sh * (1 - Math.max(0.18, Math.min(0.92, fillFrac)));
+    const fluidTop = sy + sh * (1 - Math.max(0.10, Math.min(0.95, fillFrac)));
     const fg = ctx.createLinearGradient(0, fluidTop, 0, sy + sh);
-    fg.addColorStop(0, "#fff0a8");
-    fg.addColorStop(0.22, "#ffae2b");
-    fg.addColorStop(0.75, "#c93b0e");
-    fg.addColorStop(1, "#5c1404");
+    fg.addColorStop(0, isLow ? "#a8d8ff" : "#fff0a8");
+    fg.addColorStop(0.22, isHigh ? "#ff5c38" : isLow ? "#4e9fd6" : "#ffae2b");
+    fg.addColorStop(0.75, isLow ? "#1e4b6e" : "#c93b0e");
+    fg.addColorStop(1, isLow ? "#0e2233" : "#5c1404");
     ctx.fillStyle = fg;
     ctx.fillRect(sx, fluidTop, sw, sy + sh - fluidTop);
 
     // Subtle rising bubble shimmer
-    const bubY = sy + sh - ((sim.time * 28 + x) % Math.max(20, sy + sh - fluidTop));
+    const bubY = sy + sh - ((sim.time * (22 + pressure * 0.35) + x) % Math.max(20, sy + sh - fluidTop));
     ctx.fillStyle = "rgba(255, 240, 170, 0.45)";
     ctx.beginPath();
     ctx.arc(sx + sw * 0.5 + Math.sin(sim.time * 4 + x) * 3, bubY, 2.5, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
 
-    ctx.strokeStyle = "#8a6d30";
+    ctx.strokeStyle = isHigh ? "#ff684a" : isLow ? "#6ab9ff" : "#8a6d30";
     ctx.lineWidth = 1.6;
     roundRect(ctx, sx, sy, sw, sh, 6);
     ctx.stroke();
 
-    // Stenciled tank label plate
-    ctx.fillStyle = "rgba(12, 14, 18, 0.85)";
-    ctx.fillRect(x + w / 2 - 26, y + h - 30, 52, 16);
+    // Stenciled tank label & live individual BAR pressure plate
+    const pw = Math.min(w - 6, 58);
+    ctx.fillStyle = "rgba(10, 12, 16, 0.9)";
+    roundRect(ctx, x + (w - pw) / 2, y + h - 42, pw, 34, 4);
+    ctx.fill();
+    ctx.strokeStyle = isHigh ? "#e24a32" : isLow ? "#58a8df" : "rgba(197, 155, 67, 0.45)";
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
     ctx.fillStyle = "#b59a62";
-    ctx.font = "700 9px ui-monospace, Consolas, monospace";
+    ctx.font = "700 8px ui-monospace, Consolas, monospace";
     ctx.textAlign = "center";
-    ctx.fillText(label, x + w / 2, y + h - 19);
+    ctx.fillText(`${label}·${source === "left" ? "L" : "R"}`, x + w / 2, y + h - 29);
+
+    ctx.fillStyle = isHigh ? "#ff684a" : isLow ? "#7ec7ff" : "#ffe08a";
+    ctx.font = "800 11px ui-monospace, Consolas, monospace";
+    ctx.fillText(`${Math.round(pressure)} BAR`, x + w / 2, y + h - 14);
 
     ctx.restore();
   }
@@ -2420,6 +2458,71 @@
 
     // Pours counter next to integrity
     drawHUDPlate(812, 14, 118, 58, "POURS", `${sim.pours}`, "#e9e0cc");
+
+    // Linked Tank Pressure HUD Console (bottom-right deck beside controls)
+    drawTankPressureHUD();
+  }
+
+  function drawTankPressureHUD() {
+    const hx = 964;
+    const hy = 545;
+    const hw = 290;
+    const hh = 112;
+
+    ctx.fillStyle = "rgba(16, 19, 25, 0.94)";
+    ctx.strokeStyle = "rgba(197, 155, 67, 0.58)";
+    ctx.lineWidth = 2;
+    roundRect(ctx, hx, hy, hw, hh, 8);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = "#e5be67";
+    ctx.font = "800 10px 'Segoe UI', sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText("LINKED TANK PRESSURES", hx + 14, hy + 18);
+    ctx.textAlign = "right";
+    ctx.fillStyle = "#9c917d";
+    ctx.font = "700 9px ui-monospace, Consolas, monospace";
+    ctx.fillText("L/R COUPLED", hx + hw - 14, hy + 18);
+
+    const colW = (hw - 36) / 2;
+    const rowH = 38;
+    for (let i = 0; i < tanks.length; i++) {
+      const tk = tanks[i];
+      const col = i % 2;
+      const row = Math.floor(i / 2);
+      const cx = hx + 12 + col * (colW + 12);
+      const cy = hy + 26 + row * (rowH + 6);
+      const isHigh = tk.pressure >= 82;
+      const isLow = tk.pressure <= 18;
+      const pCol = isHigh ? "#ff5c38" : isLow ? "#6ab9ff" : "#ffca4a";
+
+      ctx.fillStyle = "rgba(9, 11, 15, 0.85)";
+      roundRect(ctx, cx, cy, colW, rowH, 4);
+      ctx.fill();
+      ctx.strokeStyle = isHigh ? "rgba(255, 92, 56, 0.7)" : isLow ? "rgba(106, 185, 255, 0.6)" : "rgba(197, 155, 67, 0.25)";
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+
+      ctx.fillStyle = "#cfc3ad";
+      ctx.font = "700 9px ui-monospace, Consolas, monospace";
+      ctx.textAlign = "left";
+      ctx.fillText(`${tk.id} (${tk.source === "left" ? "L" : "R"})`, cx + 7, cy + 13);
+
+      ctx.fillStyle = pCol;
+      ctx.font = "800 11px ui-monospace, Consolas, monospace";
+      ctx.textAlign = "right";
+      ctx.fillText(`${Math.round(tk.pressure)} BAR`, cx + colW - 7, cy + 13);
+
+      // Mini pressure bar
+      const bx = cx + 7;
+      const by = cy + 21;
+      const bw = colW - 14;
+      ctx.fillStyle = "#191d24";
+      ctx.fillRect(bx, by, bw, 9);
+      ctx.fillStyle = pCol;
+      ctx.fillRect(bx + 1, by + 1, Math.max(0, (bw - 2) * (tk.pressure / 100)), 7);
+    }
   }
 
   function drawHUDPlate(x, y, w, h, label, value, color) {
