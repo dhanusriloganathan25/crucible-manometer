@@ -201,10 +201,29 @@
     squash: 1,       // subtle vertical squash/stretch on pour/boundary hit
     minX: 70,        // left deck steel boundary stop
     maxX: 1210,      // right deck steel boundary stop
+    halfW: 18,       // collision half-width
+    height: 88,      // collision height
+    invuln: 0,       // brief damage invulnerability after hazard hit
     maxSpeed: 340,
     accel: 2100,
     friction: 11.5,
   };
+
+  // Solid deck obstacles (player cannot pass through these!)
+  const SOLID_OBSTACLES = [
+    { id: "SLAG CRATE", x: 132, y: 486, w: 56, h: 48, type: "crate" },
+    { id: "BARRICADE",  x: 1142, y: 482, w: 52, h: 52, type: "stanchion" },
+  ];
+
+  // Cyclic floor steam-vent hazards
+  const steamVents = [
+    { x: 485, w: 46, timer: 2.4, phase: "idle" },   // idle | warn | erupt
+    { x: 785, w: 46, timer: 5.2, phase: "idle" },
+  ];
+
+  // Falling molten slag drop hazards
+  const slagDrops = [];
+  let slagSpawnTimer = 3.2;
 
   // Simulation state
   const sim = {
@@ -380,6 +399,13 @@
     player.actionTimer = 0;
     player.actionType = "";
     player.squash = 1;
+    player.invuln = 0;
+    slagDrops.length = 0;
+    slagSpawnTimer = 3.2;
+    steamVents[0].timer = 2.4;
+    steamVents[0].phase = "idle";
+    steamVents[1].timer = 5.2;
+    steamVents[1].phase = "idle";
   }
 
   function startGame() {
@@ -1136,6 +1162,7 @@
     drawAuxManometer();
     drawCrucibleFurnace();
     drawManometerUTube();
+    drawObstaclesAndHazards();
     drawPlayerCharacter();
     drawDiegeticControls();
     drawParticles();
@@ -1150,6 +1177,7 @@
   function updatePlayer(dt) {
     player.idlePhase += dt * 3.2;
     player.squash += (1 - player.squash) * Math.min(1, dt * 12);
+    if (player.invuln > 0) player.invuln = Math.max(0, player.invuln - dt);
     if (player.actionTimer > 0) {
       player.actionTimer = Math.max(0, player.actionTimer - dt);
       if (player.actionTimer === 0) player.actionType = "";
@@ -1160,6 +1188,9 @@
       player.vx *= Math.exp(-8 * dt);
       return;
     }
+
+    // Update foundry hazards (floor steam grates & falling slag drops)
+    updateHazards(dt);
 
     const moveDir = (input.right ? 1 : 0) - (input.left ? 1 : 0);
     if (moveDir !== 0) {
@@ -1176,6 +1207,36 @@
     if (player.vx < -player.maxSpeed) player.vx = -player.maxSpeed;
 
     player.x += player.vx * dt;
+
+    // Solid AABB obstacle collision resolution (prevents player passing through!)
+    const pTop = player.y - player.height;
+    const pBot = player.y;
+    for (const ob of SOLID_OBSTACLES) {
+      const overlapY = pBot > ob.y && pTop < ob.y + ob.h;
+      if (!overlapY) continue;
+      const pLeft = player.x - player.halfW;
+      const pRight = player.x + player.halfW;
+      if (pRight > ob.x && pLeft < ob.x + ob.w) {
+        const pushLeft = pRight - ob.x;
+        const pushRight = (ob.x + ob.w) - pLeft;
+        if (pushLeft < pushRight) {
+          player.x = ob.x - player.halfW;
+          if (player.vx > 65) {
+            spawnSpark(ob.x, player.y - 26, 4, 100, "#ffbe55");
+            player.squash = 0.92;
+            audio.playClank();
+          }
+        } else {
+          player.x = ob.x + ob.w + player.halfW;
+          if (player.vx < -65) {
+            spawnSpark(ob.x + ob.w, player.y - 26, 4, 100, "#ffbe55");
+            player.squash = 0.92;
+            audio.playClank();
+          }
+        }
+        player.vx = 0;
+      }
+    }
 
     // Movement boundaries with soft steel bumper feedback
     if (player.x < player.minX) {
@@ -1207,6 +1268,170 @@
       player.stepTimer = 0.08;
     }
   }
+
+    // Check hazard hit damage while standing in front of vents/slag
+    function hurtPlayer(damage, label, sourceX) {
+      if (player.invuln > 0 || mode !== "playing") return;
+      player.invuln = 1.05;
+      sim.integrity = Math.max(0, sim.integrity - damage);
+      sim.hitFlash = 0.42;
+      sim.shake = Math.max(sim.shake, 10);
+      const pushDir = player.x >= sourceX ? 1 : -1;
+      player.vx = pushDir * 240;
+      player.squash = 0.82;
+      spawnSpark(player.x, player.y - 42, 12, 190, "#ff5c38");
+      audio.tone(160, 0.22, "sawtooth", 0.09, 70);
+      addPopup(player.x, player.y - 98, `${label} -${damage}%`, "#ff684d");
+      if (sim.integrity <= 0) {
+        endGame(label.includes("STEAM") ? "STEAM HAZARD RUPTURE" : "SLAG BURN FAILURE");
+      }
+    }
+
+    function updateHazards(dt) {
+      // Cyclic floor steam grates
+      for (const v of steamVents) {
+        v.timer -= dt;
+        if (v.phase === "idle" && v.timer <= 0) {
+          v.phase = "warn";
+          v.timer = 1.25;
+        } else if (v.phase === "warn") {
+          if (Math.random() < 0.35) spawnSteam(v.x, 524, 0, -0.6, 1, false);
+          if (v.timer <= 0) {
+            v.phase = "erupt";
+            v.timer = 1.45;
+            audio.tone(240, 0.24, "sawtooth", 0.05, 130);
+          }
+        } else if (v.phase === "erupt") {
+          if (Math.random() < 0.85) spawnSteam(v.x + (Math.random() - 0.5) * 20, 522, 0, -2.1, 1, false);
+          // AABB check against player inside steam column
+          const overlapX = Math.abs(player.x - v.x) < player.halfW + v.w * 0.42;
+          if (overlapX && player.y > 410) {
+            hurtPlayer(10, "STEAM BURN!", v.x);
+          }
+          if (v.timer <= 0) {
+            v.phase = "idle";
+            v.timer = Math.max(3.2, 6.2 - sim.heat * 0.35) + Math.random() * 1.8;
+          }
+        }
+      }
+
+      // Falling molten slag drops from overhead header
+      slagSpawnTimer -= dt;
+      if (slagSpawnTimer <= 0) {
+        slagSpawnTimer = Math.max(1.8, 3.8 - sim.heat * 0.25) + Math.random() * 1.5;
+        const dropX = 240 + Math.random() * 780;
+        slagDrops.push({ x: dropX, y: 102, vy: 210 + sim.heat * 22, r: 9 });
+      }
+      for (let i = slagDrops.length - 1; i >= 0; i--) {
+        const d = slagDrops[i];
+        d.vy += 260 * dt;
+        d.y += d.vy * dt;
+
+        // Player AABB collision against falling molten drop
+        const hitX = Math.abs(player.x - d.x) < player.halfW + d.r;
+        const hitY = d.y + d.r > player.y - player.height && d.y - d.r < player.y;
+        if (hitX && hitY) {
+          hurtPlayer(8, "SLAG HIT!", d.x);
+          slagDrops.splice(i, 1);
+          continue;
+        }
+        if (d.y >= 530) {
+          spawnSpark(d.x, 528, 7, 130, "#ff9d2e");
+          slagDrops.splice(i, 1);
+        }
+      }
+    }
+
+    function drawObstaclesAndHazards() {
+      // Draw floor steam-grate hazard vents
+      for (const v of steamVents) {
+        const gx = v.x - v.w / 2;
+        const gy = 524;
+        ctx.fillStyle = v.phase === "erupt" ? "#ff6835" : v.phase === "warn" ? "#b87922" : "#222730";
+        ctx.fillRect(gx, gy, v.w, 10);
+        ctx.strokeStyle = v.phase === "idle" ? "#4b515c" : "#ffe066";
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(gx, gy, v.w, 10);
+        for (let sx = gx + 6; sx < gx + v.w - 4; sx += 8) {
+          ctx.fillStyle = "#0e1014";
+          ctx.fillRect(sx, gy + 2, 4, 6);
+        }
+        if (v.phase === "warn") {
+          ctx.fillStyle = `rgba(255, 190, 74, ${0.4 + 0.4 * Math.sin(sim.time * 18)})`;
+          ctx.font = "800 9px ui-monospace, Consolas, monospace";
+          ctx.textAlign = "center";
+          ctx.fillText("▲ STEAM", v.x, gy - 6);
+        } else if (v.phase === "erupt") {
+          const jetGrad = ctx.createLinearGradient(0, 410, 0, gy);
+          jetGrad.addColorStop(0, "rgba(255, 255, 255, 0)");
+          jetGrad.addColorStop(0.5, "rgba(235, 238, 242, 0.45)");
+          jetGrad.addColorStop(1, "rgba(255, 168, 92, 0.72)");
+          ctx.fillStyle = jetGrad;
+          ctx.fillRect(v.x - v.w * 0.4, 410, v.w * 0.8, gy - 410);
+        }
+      }
+
+      // Draw falling molten slag drops + ground warning shadows
+      for (const d of slagDrops) {
+        const proximity = Math.max(0.15, Math.min(1, (d.y - 100) / 430));
+        ctx.fillStyle = `rgba(255, 120, 35, ${proximity * 0.55})`;
+        ctx.beginPath();
+        ctx.ellipse(d.x, 531, 10 + proximity * 10, 3.5, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        const dg = ctx.createRadialGradient(d.x, d.y - 2, 1, d.x, d.y, d.r + 3);
+        dg.addColorStop(0, "#fff4ba");
+        dg.addColorStop(0.45, "#ff9d26");
+        dg.addColorStop(1, "rgba(210, 50, 12, 0.2)");
+        ctx.fillStyle = dg;
+        ctx.beginPath();
+        ctx.arc(d.x, d.y, d.r + 2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Draw solid deck obstacles (riveted iron slag crate & steel barricade)
+      for (const ob of SOLID_OBSTACLES) {
+        ctx.save();
+        ctx.fillStyle = "rgba(0, 0, 0, 0.45)";
+        ctx.fillRect(ob.x - 4, ob.y + ob.h - 2, ob.w + 8, 6);
+
+        if (ob.type === "crate") {
+          const cg = ctx.createLinearGradient(ob.x, 0, ob.x + ob.w, 0);
+          cg.addColorStop(0, "#232832");
+          cg.addColorStop(0.5, "#38404d");
+          cg.addColorStop(1, "#181c22");
+          ctx.fillStyle = cg;
+          roundRect(ctx, ob.x, ob.y, ob.w, ob.h, 4);
+          ctx.fill();
+          ctx.strokeStyle = "#8a6d30";
+          ctx.lineWidth = 2;
+          ctx.stroke();
+
+          // Diagonal cross-bracing
+          ctx.strokeStyle = "#14171c";
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.moveTo(ob.x + 6, ob.y + 6);
+          ctx.lineTo(ob.x + ob.w - 6, ob.y + ob.h - 6);
+          ctx.moveTo(ob.x + ob.w - 6, ob.y + 6);
+          ctx.lineTo(ob.x + 6, ob.y + ob.h - 6);
+          ctx.stroke();
+        } else {
+          // Hazard-striped steel barricade stanchion
+          ctx.fillStyle = "#262c35";
+          roundRect(ctx, ob.x, ob.y, ob.w, ob.h, 5);
+          ctx.fill();
+          ctx.strokeStyle = "#c59b43";
+          ctx.lineWidth = 2;
+          ctx.stroke();
+          ctx.fillStyle = "#c59b43";
+          for (let sy = ob.y + 8; sy < ob.y + ob.h - 6; sy += 12) {
+            ctx.fillRect(ob.x + 6, sy, ob.w - 12, 5);
+          }
+        }
+        ctx.restore();
+      }
+    }
 
   function drawPlayerCharacter() {
     // Draw steel deck boundary stops at left & right edges of walkable zone
@@ -1246,6 +1471,9 @@
     ctx.fill();
 
     ctx.save();
+    if (player.invuln > 0 && Math.floor(sim.time * 16) % 2 === 0) {
+      ctx.globalAlpha = 0.45;
+    }
     ctx.translate(x, y);
     ctx.scale(player.facing, player.squash);
     ctx.rotate(lean);
@@ -1362,6 +1590,9 @@
 
   function drawOperatorArm(x, y, angle, sleeveCol, gloveCol, holdWrench = false) {
     ctx.save();
+    if (player.invuln > 0 && Math.floor(sim.time * 16) % 2 === 0) {
+      ctx.globalAlpha = 0.45;
+    }
     ctx.translate(x, y);
     ctx.rotate(angle);
     ctx.strokeStyle = sleeveCol;
